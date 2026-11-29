@@ -1,4 +1,5 @@
 import ArdiaBrowser
+import ArdiaDesign
 import ExpoModulesCore
 import QuartzCore
 import UIKit
@@ -38,6 +39,7 @@ public final class PageViewModule: Module {
     OnCreate {
       onMain {
         PhonePages.shared.pageSink = { [weak self] event in self?.sendEvent("onPageEngineEvent", event) }
+        FullPageScreenshots.shared.install()
       }
     }
 
@@ -179,7 +181,7 @@ public final class PageViewModule: Module {
       try MainActor.assumeIsolated { try PhonePages.shared.setDesktopSite(pageID, enabled) }
     }.runOnQueue(.main)
 
-    AsyncFunction("download") { (pageID: String, url: String) in
+    AsyncFunction("download") { (pageID: String, url: String, _: String?) in
       try MainActor.assumeIsolated {
         let page = try PhonePages.shared.require(pageID)
         guard let target = URL(string: url) else { throw PagePayloads.badArgs("Not a URL: \(url)") }
@@ -250,6 +252,10 @@ public final class PageViewModule: Module {
 
     AsyncFunction("evaluate") { (pageID: String, script: String, promise: Promise) in
       Self.main(promise) { try await PhonePages.shared.evaluate(pageID, script: script) }
+    }.runOnQueue(.main)
+
+    AsyncFunction("setShownPage") { (pageID: String?) in
+      MainActor.assumeIsolated { PhonePages.shared.setShownPage(pageID) }
     }.runOnQueue(.main)
 
     AsyncFunction("discardBackgroundPages") { (keeping: String?) in
@@ -357,6 +363,18 @@ public final class PageViewModule: Module {
           "siteMode": site.map(PagePayloads.nightShade),
           "mode": PagePayloads.nightShade(preferences.nightShade(for: host, isPrivate: isPrivate == true)),
         ]
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("setPageScheme") { (scheme: String?) -> Bool in
+      try MainActor.assumeIsolated {
+        let parsed = try scheme.map { raw in
+          guard let value = PageScheme(rawValue: raw) else { throw PagePayloads.badArgs("Unknown page scheme \(raw)") }
+          return value
+        }
+        let engine = PhonePages.shared.engine
+        if engine.preferences.pageScheme != parsed { engine.preferences.pageScheme = parsed } else { engine.applyPageStyle() }
+        return engine.pageIsDark
       }
     }.runOnQueue(.main)
 
@@ -484,6 +502,11 @@ public final class PageViewModule: Module {
 
       Prop("pullToRefresh") { (view: PageView, pulls: Bool?) in
         view.pullToRefresh = pulls ?? true
+      }
+
+      Prop("summaryLook") { (view: PageView, look: [String: Any]?) in
+        view.summaryColors = LookColors(color: look?["color"] as? String, themeColors: look?["themeColors"] as? [String], darkThemeColors: look?["darkThemeColors"] as? [String], themeLook: ThemeLook(sanitizing: look?["themeLook"]))
+        view.summaryDark = look?["dark"] as? Bool
       }
 
       OnViewDidUpdateProps { (view: PageView) in
