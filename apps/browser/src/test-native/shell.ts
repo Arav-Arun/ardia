@@ -49,7 +49,7 @@ export const refusedSyncs = { on: false };
 export const linkedButUnsynced = { on: false };
 export const heldCopies = { on: false, queue: [] as (() => void)[] };
 export const heldSaves = { on: false, queue: [] as (() => void)[] };
-export const refusedSaves = { on: false };
+export const refusedSaves = { on: false, of: new Set<string>() };
 export const refusedWrites = { on: false, returnsFalse: false, landingFails: false };
 export const bangListServer: { reply: ((etag: string | null) => Promise<BangListReply>) | null } = { reply: null };
 export const appInfo: Partial<SystemInfo> = { appVersion: "1.0" };
@@ -266,12 +266,14 @@ const documents: Modules["ArdiaDocuments"] = {
   writeDocument: (name, contents) => {
     if (refusedWrites.on) throw new Error("write refused");
     if (refusedWrites.returnsFalse) return false as unknown as void;
+    if (refusedSaves.of.has(name)) return;
     docs.set(name, contents);
     stagedDocs.delete(name);
     unreadableDocs.delete(name);
   },
   saveDocument: (name, contents) =>
     new Promise((resolve, reject) => {
+      if (refusedSaves.of.has(name)) return reject(new Error("save refused"));
       stagedDocs.set(name, contents);
       if (refusedSaves.on) return reject(new Error("save refused"));
       const land = () => {
@@ -286,7 +288,7 @@ const documents: Modules["ArdiaDocuments"] = {
       if (heldSaves.on) heldSaves.queue.push(land);
       else land();
     }),
-  documentSaved: () => (refusedWrites.on || refusedWrites.landingFails ? Promise.reject(new Error("save refused")) : Promise.resolve()),
+  documentSaved: (name) => (refusedWrites.on || refusedWrites.landingFails || refusedSaves.of.has(name) ? Promise.reject(new Error("save refused")) : Promise.resolve()),
   removeDocument: (name) => void (docs.delete(name), stagedDocs.delete(name), unreadableDocs.delete(name)),
   listDocuments: (prefix) => [...new Set([...docs.keys(), ...unreadableDocs])].filter((name) => name.startsWith(prefix)),
   syncDocument: (name) => {
@@ -342,6 +344,7 @@ const app: Modules["ArdiaApp"] = {
   appIcons: () => Promise.resolve([]),
   appIcon: () => Promise.resolve("default"),
   setAppIcon: () => Promise.resolve(),
+  appIconOnBundle: () => Promise.resolve("default"),
   systemInfo: () => ({ ...appInfo }) as SystemInfo,
   openExternalURL: () => Promise.resolve(false),
   launchConfig: () => structuredClone(launch),
