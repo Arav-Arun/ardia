@@ -156,3 +156,38 @@ fn the_live_page_in_another_window_moves_into_the_split() {
     );
     assert!(s.w.state.split_of(live.as_str()).is_some());
 }
+
+#[test]
+fn a_split_of_a_live_tab_and_a_sleeping_tab_lists_each_tab_once() {
+    let mut s = shared();
+    s.w.act(Action::FocusWindow {
+        window: s.a.clone(),
+    });
+    let ys: Vec<TabId> =
+        s.w.state
+            .tabs
+            .values()
+            .filter(|t| t.url == Y)
+            .map(|t| t.id.clone())
+            .collect();
+    let tabs = Arc::make_mut(&mut s.w.state.tabs);
+    for id in &ys {
+        Arc::make_mut(tabs.get_mut(id).unwrap()).page = TabPage::ASLEEP;
+    }
+    assert!(s.w.state.tabs[&row(&s.w, &s.a, X)].page.has_page());
+    assert!(
+        ys.iter()
+            .all(|id| !s.w.state.tabs[id].page.has_page() && s.w.state.tabs[id].page.wake.is_none()),
+        "y has neither a page nor a restore anywhere"
+    );
+
+    split_x_and_y_in_a(&mut s);
+
+    let y_key = s.w.state.tabs[&row(&s.w, &s.a, Y)].pin_key().to_owned();
+    assert_eq!(
+        rows_of(&s.w, &s.b, &y_key),
+        0,
+        "B no longer lists the sleeping pane: {:?}",
+        s.w.urls(&s.b)
+    );
+}

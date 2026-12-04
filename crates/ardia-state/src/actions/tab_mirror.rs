@@ -403,8 +403,7 @@ impl Tx<'_> {
             let Some(pane) = self.s.tabs.get(id) else {
                 continue;
             };
-            if !(pane.page.has_page() || pane.page.wake.is_some())
-                || pane.pin.is_some()
+            if pane.pin.is_some()
                 || pinned.contains(&pane.id)
                 || !is_regular(self.s.windows.get(&pane.window_id))
             {
