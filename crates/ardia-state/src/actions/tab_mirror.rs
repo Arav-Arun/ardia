@@ -36,6 +36,10 @@ impl ListMember {
     }
 }
 
+fn owns_native_page(t: &Tab) -> bool {
+    t.page.has_page() || t.page.wake.is_some() || t.live.discarded
+}
+
 fn list_section(s: &BrowserState, w: &BrowserWindow, profile: &ProfileId) -> Section {
     let member = ListMember::of(s);
     list_section_with(s, w, profile, &member)
@@ -399,6 +403,7 @@ impl Tx<'_> {
         let pinned = groups::pinned_group_members(&self.s.groups);
         let mut gone: Vec<TabId> = Vec::new();
         let mut apart: Vec<TabId> = Vec::new();
+        let mut moving_in: Vec<(TabId, TabId)> = Vec::new();
         for id in panes.iter().filter(|id| !was_paired.contains(*id)) {
             let Some(pane) = self.s.tabs.get(id) else {
                 continue;
@@ -409,6 +414,7 @@ impl Tx<'_> {
             {
                 continue;
             }
+            let mut pane_owns_page = owns_native_page(pane);
             for t in self.s.tabs.values() {
                 if t.window_id == pane.window_id
                     || t.profile_id != pane.profile_id
@@ -419,21 +425,31 @@ impl Tx<'_> {
                     || !is_regular(self.s.windows.get(&t.window_id))
                     || gone.contains(&t.id)
                     || apart.contains(&t.id)
+                    || moving_in.iter().any(|(copy, _)| *copy == t.id)
                 {
                     continue;
                 }
-                let mirrors_pane = !t.page.has_page()
-                    && t.page.wake.is_none()
-                    && t.url == pane.url
+                let shows_pane = t.url == pane.url
                     && crate::pin_share::holder_of_page(Some(t)).is_none_or(|h| *h == pane.id);
-                if mirrors_pane {
+                if shows_pane && !owns_native_page(t) {
                     gone.push(t.id.clone());
+                } else if shows_pane && !pane_owns_page && t.live.discarded {
+                    moving_in.push((t.id.clone(), pane.id.clone()));
+                    pane_owns_page = true;
                 } else {
                     apart.push(t.id.clone());
                 }
             }
         }
         self.with_own_keys(&apart);
+        for (copy, pane) in &moving_in {
+            let Some(window) = self.s.tabs.get(copy).map(|t| t.window_id.clone()) else {
+                continue;
+            };
+            self.swap_places(copy, pane);
+            self.keep_shown_profile(&window, std::slice::from_ref(pane));
+            self.remove_tabs(std::slice::from_ref(pane), false);
+        }
         if gone.is_empty() {
             return;
         }

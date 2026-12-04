@@ -191,3 +191,41 @@ fn a_split_of_a_live_tab_and_a_sleeping_tab_lists_each_tab_once() {
         s.w.urls(&s.b)
     );
 }
+
+#[test]
+fn a_slept_tab_in_another_window_moves_into_the_split_with_its_history() {
+    let mut s = shared();
+    s.w.act(Action::FocusWindow {
+        window: s.b.clone(),
+    });
+    let slept = row(&s.w, &s.b, Y);
+    assert!(s.w.state.tabs[&slept].page.has_page(), "B holds y's page");
+    s.w.act(Action::ActivateTab {
+        tab: row(&s.w, &s.b, X),
+    });
+    s.w.act(Action::SleepTabs {
+        tabs: vec![slept.clone()],
+    });
+    let t = &s.w.state.tabs[&slept];
+    assert!(
+        t.live.discarded && !t.page.has_page(),
+        "y's native tab in B is discarded, not closed"
+    );
+    s.w.act(Action::FocusWindow {
+        window: s.a.clone(),
+    });
+    s.w.act(Action::ActivateTab {
+        tab: row(&s.w, &s.a, X),
+    });
+
+    split_x_and_y_in_a(&mut s);
+
+    let kept =
+        s.w.state
+            .tabs
+            .get(&slept)
+            .expect("the slept tab keeps its native tab and history");
+    assert_eq!(kept.window_id, s.a, "the slept tab is the pane now");
+    assert!(s.w.state.split_of(slept.as_str()).is_some());
+    assert!(kept.live.discarded);
+}
