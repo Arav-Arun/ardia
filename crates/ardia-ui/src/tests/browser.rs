@@ -523,7 +523,6 @@ fn an_inline_completion_keeps_row_0_its_hint_and_enter_over_an_action_keyword(
     let before = super::little_ardia_counts::taken(&sharing);
     assert_eq!(before("command_bar_inline_completions_over_actions"), 0);
 
-    // "console" is a keyword of Developer Tools.
     browser.typed(cx, "e");
     let (completion, first, hint, devtools_listed) = browser.view(cx, |view| {
         let panel = view.panel();

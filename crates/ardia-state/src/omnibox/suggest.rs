@@ -109,7 +109,6 @@ pub struct SuggestionResult {
     pub items: Vec<Suggestion>,
     pub completion: String,
     pub via: Vec<(String, SuggestionVia)>,
-    /// An exact action title or keyword match gave row 0 to the inline completion (#6478).
     pub action_yielded: bool,
 }
 
