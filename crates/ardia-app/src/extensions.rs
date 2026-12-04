@@ -444,6 +444,7 @@ pub struct SidePanelEntry {
     pub hidden: bool,
     pub shown_tabs: std::collections::HashSet<TabId>,
     pub closed_tabs: std::collections::HashSet<TabId>,
+    pub closed_pages: std::collections::HashSet<String>,
     pub cards: Vec<SidePanelCard>,
     pub synced_for: Option<TabId>,
     pub sync_queued: bool,
@@ -1572,6 +1573,7 @@ impl AppCoordinator {
             && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
         {
             entry.closed_tabs.remove(&tab);
+            entry.closed_pages.clear();
         }
         self.sync_side_panel(window);
     }
@@ -1594,16 +1596,21 @@ impl AppCoordinator {
                     .tab(id.as_str())
                     .is_some_and(|t| &t.window_id == window)
             };
-            let shared = entry.cards.iter().any(|card| {
-                card.owners.contains(&tab)
-                    && card
-                        .owners
-                        .iter()
-                        .any(|id| *id != tab && live(id) && !entry.closed_tabs.contains(id))
-            });
+            if let Some(card) = entry.cards.iter().find(|card| card.owners.contains(&tab)) {
+                entry.closed_pages.insert(card.url.clone());
+            }
             entry.shown_tabs.remove(&tab);
             entry.closed_tabs.insert(tab);
-            !shared && entry.shown_tabs.iter().any(live)
+            let shows_closed_page = |id: &TabId| {
+                entry
+                    .cards
+                    .iter()
+                    .any(|card| card.owners.contains(id) && entry.closed_pages.contains(&card.url))
+            };
+            entry
+                .shown_tabs
+                .iter()
+                .any(|id| live(id) && !shows_closed_page(id))
         };
         if others {
             self.hide_side_panel(window);
@@ -1677,6 +1684,22 @@ impl AppCoordinator {
             }
             return;
         };
+        let page_closed = self
+            .bridge
+            .lock()
+            .side_panels
+            .get_mut(window)
+            .is_some_and(|entry| {
+                let closed = entry.closed_pages.contains(&url);
+                if closed {
+                    entry.shown_tabs.remove(&tab);
+                }
+                closed
+            });
+        if page_closed {
+            self.hide_side_panel(window);
+            return;
+        }
         let (warm, kept_for_tab) = self
             .bridge
             .lock()
@@ -1742,13 +1765,15 @@ impl AppCoordinator {
                     .is_some_and(|t| &t.window_id == window)
             };
             let closed = entry.closed_tabs.clone();
+            let closed_pages = entry.closed_pages.clone();
             let mut dropped = Vec::new();
             entry.cards.retain(|card| {
                 let kept = card.engine_tab == opened
-                    || card
-                        .owners
-                        .iter()
-                        .any(|id| live(id) && !closed.contains(id));
+                    || (!closed_pages.contains(&card.url)
+                        && card
+                            .owners
+                            .iter()
+                            .any(|id| live(id) && !closed.contains(id)));
                 if !kept {
                     dropped.push(card.engine_tab);
                 }

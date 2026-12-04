@@ -89,6 +89,11 @@ fn showing(app: &AppCoordinator, window: &WindowId) -> bool {
     app.side_panel(window).is_some()
 }
 
+fn own_panel_page(engine: &MockBrowserEngine, app: &AppCoordinator, tab: &TabId, path: &str) {
+    let engine_tab = app.engine_tab(tab).expect("a live page");
+    engine.set_tab_side_panel(engine_tab, "a", path);
+}
+
 #[derive(Clone, Copy)]
 enum Close {
     Button,
@@ -135,11 +140,12 @@ fn closing_a_panel_that_shows_the_same_page_on_every_tab_closes_it_in_the_window
 fn a_tab_with_its_own_panel_page_keeps_it_when_another_tab_closes_its_panel() {
     for by in [Close::Button, Close::Toolbar] {
         let engine = Arc::new(MockBrowserEngine::started());
-        engine.set_side_panel_per_tab("a");
         let app = coordinator(&engine);
         let window = main_window(&app);
         let one = open_tab(&app, &window, "https://one.example/");
         let two = open_tab(&app, &window, "https://two.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        own_panel_page(&engine, &app, &two, "panel.html?tab=2");
         switch_to(&app, &window, &one);
         app.toggle_side_panel(window.clone(), "a".into());
         show(&app, &window);
@@ -158,6 +164,48 @@ fn a_tab_with_its_own_panel_page_keeps_it_when_another_tab_closes_its_panel() {
             !showing(&app, &window),
             "the tab it was closed on stays closed"
         );
+        app.begin_shutdown();
+    }
+}
+
+#[test]
+fn closing_the_default_page_keeps_it_closed_while_a_tab_keeps_its_own_page() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        switch_to(&app, &window, &one);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        switch_to(&app, &window, &two);
+        assert!(
+            showing(&app, &window),
+            "the default page shows on the next tab"
+        );
+
+        close(&app, &window, by);
+        assert!(!showing(&app, &window));
+        switch_to(&app, &window, &three);
+        assert!(
+            !showing(&app, &window),
+            "a tab that hasn't shown it yet doesn't bring the default page back"
+        );
+        open_tab(&app, &window, "https://four.example/");
+        assert!(!showing(&app, &window), "nor does a new tab");
+        switch_to(&app, &window, &one);
+        assert!(
+            showing(&app, &window),
+            "the first tab's own page is still open"
+        );
+
+        switch_to(&app, &window, &three);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        assert!(showing(&app, &window), "the toolbar button opens it again");
         app.begin_shutdown();
     }
 }
