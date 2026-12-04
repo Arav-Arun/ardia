@@ -1,0 +1,163 @@
+use std::sync::Arc;
+
+use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_state::actions::{Action, NewTab};
+use ardia_state::ids::IdGen;
+use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_state::windows::WindowKind;
+use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_ui::UiHost;
+
+fn coordinator(engine: &Arc<MockBrowserEngine>) -> Arc<AppCoordinator> {
+    let store = Arc::new(BrowserStore::in_memory(
+        BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        ),
+        IdGen::with_launch("side-panel-close"),
+    ));
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
+    let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    app.set_waker(|| {});
+    app.start();
+    pump(&app);
+    app
+}
+
+fn pump(app: &AppCoordinator) {
+    for _ in 0..12 {
+        if app.pump().rounds == 0 {
+            break;
+        }
+    }
+}
+
+fn main_window(app: &AppCoordinator) -> WindowId {
+    let existing = app
+        .store()
+        .snapshot()
+        .windows
+        .values()
+        .find(|w| w.kind == WindowKind::Main)
+        .map(|w| w.id.clone());
+    existing.unwrap_or_else(|| {
+        app.dispatch_action(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: None,
+            url: None,
+            frame: None,
+        })
+        .expect("a window opens")
+        .window
+        .expect("a window")
+    })
+}
+
+fn open_tab(app: &AppCoordinator, window: &WindowId, url: &str) -> TabId {
+    app.dispatch_action(Action::NewTab {
+        window: window.clone(),
+        tab: NewTab {
+            url: Some(url.into()),
+            ..NewTab::default()
+        },
+    })
+    .expect("a tab opens");
+    pump(app);
+    show(app, window);
+    app.store()
+        .snapshot()
+        .tabs
+        .values()
+        .find(|tab| tab.window_id == *window && tab.url == url)
+        .map(|tab| tab.id.clone())
+        .expect("the tab is open")
+}
+
+fn show(app: &AppCoordinator, window: &WindowId) {
+    pump(app);
+    let _ = app.side_panel(window);
+    pump(app);
+}
+
+fn switch_to(app: &AppCoordinator, window: &WindowId, tab: &TabId) {
+    app.dispatch(Action::ActivateTab { tab: tab.clone() });
+    show(app, window);
+}
+
+fn showing(app: &AppCoordinator, window: &WindowId) -> bool {
+    app.side_panel(window).is_some()
+}
+
+#[derive(Clone, Copy)]
+enum Close {
+    Button,
+    Toolbar,
+}
+
+fn close(app: &AppCoordinator, window: &WindowId, by: Close) {
+    match by {
+        Close::Button => app.close_side_panel(window.clone()),
+        Close::Toolbar => app.toggle_side_panel(window.clone(), "a".into()),
+    }
+    show(app, window);
+}
+
+#[test]
+fn closing_a_panel_that_shows_the_same_page_on_every_tab_closes_it_in_the_window() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        switch_to(&app, &window, &one);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        assert!(showing(&app, &window), "the side panel opens");
+        switch_to(&app, &window, &two);
+        assert!(showing(&app, &window), "it stays open on the next tab");
+
+        close(&app, &window, by);
+        assert!(!showing(&app, &window));
+        switch_to(&app, &window, &one);
+        assert!(
+            !showing(&app, &window),
+            "the tab it was opened on doesn't bring it back"
+        );
+        open_tab(&app, &window, "https://three.example/");
+        assert!(!showing(&app, &window), "nor does a new tab");
+        app.begin_shutdown();
+    }
+}
+
+#[test]
+fn a_tab_with_its_own_panel_page_keeps_it_when_another_tab_closes_its_panel() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        engine.set_side_panel_per_tab("a");
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        switch_to(&app, &window, &one);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        switch_to(&app, &window, &two);
+        assert!(showing(&app, &window));
+
+        close(&app, &window, by);
+        assert!(!showing(&app, &window));
+        switch_to(&app, &window, &one);
+        assert!(
+            showing(&app, &window),
+            "the first tab's own panel page is still open"
+        );
+        switch_to(&app, &window, &two);
+        assert!(
+            !showing(&app, &window),
+            "the tab it was closed on stays closed"
+        );
+        app.begin_shutdown();
+    }
+}

@@ -1589,13 +1589,21 @@ impl AppCoordinator {
                 self.shut_side_panel(window);
                 return;
             };
-            entry.shown_tabs.remove(&tab);
-            entry.closed_tabs.insert(tab);
-            entry.shown_tabs.iter().any(|id| {
+            let live = |id: &TabId| {
                 state
                     .tab(id.as_str())
                     .is_some_and(|t| &t.window_id == window)
-            })
+            };
+            let shared = entry.cards.iter().any(|card| {
+                card.owners.contains(&tab)
+                    && card
+                        .owners
+                        .iter()
+                        .any(|id| *id != tab && live(id) && !entry.closed_tabs.contains(id))
+            });
+            entry.shown_tabs.remove(&tab);
+            entry.closed_tabs.insert(tab);
+            !shared && entry.shown_tabs.iter().any(live)
         };
         if others {
             self.hide_side_panel(window);
