@@ -5,8 +5,6 @@ use gpui::App;
 use crate::coordinator::{AppCoordinator, ShellEffect};
 
 pub fn install(cx: &mut App, coordinator: &Arc<AppCoordinator>) {
-    ardia_ui::look::set_system_increase_contrast(increase_contrast(), cx);
-    cx.set_reduce_motion(reduce_motion());
     let weak = Arc::downgrade(coordinator);
     observe(move || {
         if let Some(coordinator) = weak.upgrade() {
@@ -14,6 +12,8 @@ pub fn install(cx: &mut App, coordinator: &Arc<AppCoordinator>) {
             coordinator.effect(ShellEffect::SystemReduceMotion(reduce_motion()));
         }
     });
+    ardia_ui::look::set_system_increase_contrast(increase_contrast(), cx);
+    cx.set_reduce_motion(reduce_motion());
 }
 
 #[cfg(target_os = "macos")]
