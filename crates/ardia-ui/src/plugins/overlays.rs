@@ -285,8 +285,6 @@ impl PluginLayer {
         let content = div()
             .id("plugin-command-keys")
             .debug_selector(|| "plugin-command-sheet".into())
-            // Escape is bound to Dismiss on the window, and GPUI dispatches the binding before key
-            // listeners, so the sheet has to take the action while it has the keyboard (#6356).
             .on_action(move |_: &Dismiss, _, _| close_dismiss())
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
