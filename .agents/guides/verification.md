@@ -49,6 +49,10 @@ Use `cua-driver` (install/update via `ardia skills install --auto`) from the sta
   - `get_window_state` downscales by default — pass `"max_image_dimension": 0` for native 2x pixels. Window captures run ~180 ms apart (cannot catch 50–260 ms flashes; use in-app marks/tests for sub-frame glitches).
   - Video recording requires a persistent MCP bridge (`cua-driver mcp`); CLI one-shots return focus immediately after each command.
 
+## System Accessibility Preferences
+
+For a system preference bridge, verify the actual macOS setting both before launch and while the app is running. A test that calls a GPUI setter or shell effect directly does not prove the bridge. Register the observer before reading the initial value so a change cannot fall between the snapshot and subscription. Use the dedicated test Mac for preference changes and restore its original settings after the run.
+
 ## Filming, Liquid Glass, and Locked-Screen Captures
 
 - **Keep hidden GPUI drawing**: covered windows stop drawing, so `screencapture -l <windowID> -o` returns a stale frame. Launch with `ARDIA_FRAME_TAP=<scratch>` alongside `ARDIA_BACKGROUND=1` to keep frames updating. Note: the tap MP4 itself has only GPUI's layer (missing webpage content and native glass); use WindowServer captures for shareable proof and inspect a decoded frame before sharing.
