@@ -358,7 +358,7 @@ impl StripMotion {
             to: width,
             start: now,
         });
-        if (entry.to - width).abs() > 0.25 {
+        if !glide || (entry.to - width).abs() > 0.25 {
             if glide {
                 ardia_telemetry::counts::count("tab_strip_chip_width_glides");
             }
@@ -723,6 +723,7 @@ mod tests {
         assert_eq!(m.chip_width("a", 173.0, now, true), 92.0);
         let mid = m.chip_width("a", 173.0, now + TOGGLE / 2, true);
         assert!(mid > 92.0 && mid < 173.0);
+        assert_eq!(m.chip_width("a", 173.0, now + TOGGLE / 2, false), 173.0);
         assert_eq!(m.chip_width("a", 173.0, now + TOGGLE, true), 173.0);
         assert_eq!(m.chip_width("a", 120.0, now + TOGGLE, false), 120.0);
     }
