@@ -51,7 +51,11 @@ Use `cua-driver` (install/update via `ardia skills install --auto`) from the sta
 
 ## System Accessibility Preferences
 
-For a system preference bridge, verify the actual macOS setting both before launch and while the app is running. A test that calls a GPUI setter or shell effect directly does not prove the bridge. Register the observer before reading the initial value so a change cannot fall between the snapshot and subscription. Use the dedicated test Mac for preference changes and restore its original settings after the run.
+For a system preference bridge, verify the actual macOS setting both before launch and while the app is running. A test that calls a GPUI setter or shell effect directly does not prove the bridge. Register the observer before reading the initial value so a change cannot fall between the snapshot and subscription. Prefer an idle test Mac for preference changes and restore its original settings after the run.
+
+On macOS 27, Reduce Motion is in `x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Motion`; Increase Contrast is in the corresponding `?Display` pane. If no owner instance of System Settings is running, open an owned instance with `NSWorkspace.OpenConfiguration.activates = false` and `addsToRecentItems = false`. Use Cua Driver background AXPress on the named checkbox with a fresh snapshot token. Verify both getters from a fresh process and require the actual `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` from an independent observer. Private accessibility setters can change only their caller's cached state and are insufficient proof.
+
+Monitor application activation throughout. If Settings unexpectedly becomes frontmost, stop new test actions and report it; do not force focus back. Restore both original preference values and quit only the Settings instance the test started. Do not publish full Settings captures because its sidebar may contain an account name.
 
 ## Filming, Liquid Glass, and Locked-Screen Captures
 
