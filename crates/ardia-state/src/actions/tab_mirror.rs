@@ -390,6 +390,16 @@ impl Tx<'_> {
             }
             let window = holder.window_id.clone();
             self.swap_places(&holder.id, &t.id);
+            if t.live.discarded {
+                let _ = self.edit_tab(&t.id, Topics::TABS, false, |e| {
+                    e.page = TabPage {
+                        wake: e.page.wake.clone(),
+                        ..TabPage::ASLEEP
+                    };
+                });
+                self.with_own_keys(std::slice::from_ref(&t.id));
+                continue;
+            }
             self.keep_shown_profile(&window, std::slice::from_ref(&t.id));
             self.remove_tabs(std::slice::from_ref(&t.id), false);
         }

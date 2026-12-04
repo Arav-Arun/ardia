@@ -229,3 +229,66 @@ fn a_slept_tab_in_another_window_moves_into_the_split_with_its_history() {
     assert!(s.w.state.split_of(slept.as_str()).is_some());
     assert!(kept.live.discarded);
 }
+
+#[test]
+fn a_slept_row_split_in_its_own_window_keeps_its_native_tab() {
+    let mut s = shared();
+    s.w.act(Action::FocusWindow {
+        window: s.b.clone(),
+    });
+    let slept = row(&s.w, &s.b, Y);
+    s.w.act(Action::ActivateTab {
+        tab: row(&s.w, &s.b, X),
+    });
+    s.w.act(Action::SleepTabs {
+        tabs: vec![slept.clone()],
+    });
+    s.w.act(Action::FocusWindow {
+        window: s.a.clone(),
+    });
+    let live = row(&s.w, &s.a, Y);
+    s.w.act(Action::ActivateTab { tab: live.clone() });
+    s.w.act(Action::UpdatePage {
+        tab: live.clone(),
+        update: ardia_state::actions::PageUpdate {
+            url: Some(Y.into()),
+            ..Default::default()
+        },
+    });
+    assert!(s.w.state.tabs[&live].page.has_page(), "A holds y's page");
+    let t = &s.w.state.tabs[&slept];
+    assert!(t.live.discarded, "B's y keeps its discarded native tab");
+    assert_eq!(
+        ardia_state::pin_share::holder_of_page(Some(t)),
+        Some(&live),
+        "B's y shows A's page"
+    );
+    s.w.act(Action::FocusWindow {
+        window: s.b.clone(),
+    });
+
+    s.w.act(Action::SplitTabs {
+        tabs: vec![row(&s.w, &s.b, X), slept.clone()],
+        orientation: Orientation::Horizontal,
+    });
+
+    assert!(
+        s.w.state.tabs.contains_key(&live),
+        "A's live tab survives the split"
+    );
+    let kept =
+        s.w.state
+            .tabs
+            .get(&slept)
+            .expect("B's slept tab keeps its native tab and history");
+    assert_eq!(
+        kept.window_id, s.a,
+        "the slept tab takes the live tab's place"
+    );
+    assert_eq!(
+        s.w.state.tabs[&live].window_id, s.b,
+        "the live page is the pane now"
+    );
+    assert!(s.w.state.split_of(live.as_str()).is_some());
+    check_invariants(&s.w.state);
+}
