@@ -530,6 +530,7 @@ impl Shell {
             }
             ShellEffect::DismissControlPeer { ask } => crate::control_doorbell::dismiss(ask, cx),
             ShellEffect::SystemContrast(on) => ardia_ui::look::set_system_increase_contrast(on, cx),
+            ShellEffect::SystemReduceMotion(on) => cx.set_reduce_motion(on),
             ShellEffect::ScreenLocked => crate::screen_lock::locked(&self.coordinator, cx),
             ShellEffect::ToggleKeepOnTop { window } => {
                 #[cfg(target_os = "macos")]
@@ -1889,6 +1890,33 @@ mod tests {
             assert_eq!(cx.active_window(), Some(handle));
         });
         assert_eq!(cx.app_activations(), vec![true]);
+    }
+
+    #[gpui::test]
+    fn the_system_reduce_motion_setting_reaches_the_ui(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("reduce-motion"),
+        ));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let app = crate::AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        let mut shell = super::Shell::new(app, super::ShellMode::Standalone);
+        cx.update(|cx| {
+            assert!(!cx.reduce_motion());
+            shell.apply(crate::ShellEffect::SystemReduceMotion(true), cx);
+            assert!(cx.reduce_motion());
+            shell.apply(crate::ShellEffect::SystemReduceMotion(false), cx);
+            assert!(!cx.reduce_motion());
+        });
     }
 
     #[test]
