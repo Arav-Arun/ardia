@@ -1580,6 +1580,16 @@ impl AppCoordinator {
 
     pub(crate) fn close_side_panel_on_tab(&self, window: &WindowId) {
         let tab = self.panel_page(window);
+        let closing = tab.clone().or_else(|| {
+            let bridge = self.bridge.lock();
+            bridge
+                .side_panels
+                .get(window)
+                .and_then(|entry| entry.tab.clone())
+        });
+        let per_tab = closing
+            .as_ref()
+            .is_some_and(|closing| self.panel_turned_on_per_tab(window, closing));
         let others = {
             let state = self.store.snapshot();
             let mut bridge = self.bridge.lock();
@@ -1596,7 +1606,9 @@ impl AppCoordinator {
                     .tab(id.as_str())
                     .is_some_and(|t| &t.window_id == window)
             };
-            if let Some(card) = entry.cards.iter().find(|card| card.owners.contains(&tab)) {
+            if !per_tab
+                && let Some(card) = entry.cards.iter().find(|card| card.owners.contains(&tab))
+            {
                 entry.closed_pages.insert(card.url.clone());
             }
             entry.shown_tabs.remove(&tab);
@@ -1617,6 +1629,35 @@ impl AppCoordinator {
         } else {
             self.shut_side_panel(window);
         }
+    }
+
+    fn panel_turned_on_per_tab(&self, window: &WindowId, closing: &TabId) -> bool {
+        let Some(extension_id) = self
+            .bridge
+            .lock()
+            .side_panels
+            .get(window)
+            .map(|entry| entry.extension_id.clone())
+        else {
+            return false;
+        };
+        let Some(engine) = self.engine() else {
+            return false;
+        };
+        let profile = self.engine_profile_of(closing);
+        let state = self.store.snapshot();
+        state
+            .tabs
+            .values()
+            .filter(|tab| &tab.window_id == window && &tab.id != closing)
+            .filter(|tab| self.engine_profile_of(&tab.id) == profile)
+            .filter_map(|tab| self.engine_tab(&tab.id))
+            .any(
+                |engine_tab| match engine.side_panel_url(engine_tab, &extension_id) {
+                    Ok(url) => url.is_none_or(|url| !url.starts_with("chrome-extension://")),
+                    Err(_) => false,
+                },
+            )
     }
 
     fn hide_side_panel(&self, window: &WindowId) {

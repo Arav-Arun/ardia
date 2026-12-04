@@ -209,3 +209,37 @@ fn closing_the_default_page_keeps_it_closed_while_a_tab_keeps_its_own_page() {
         app.begin_shutdown();
     }
 }
+
+#[test]
+fn a_panel_turned_on_for_some_tabs_closes_only_on_the_tab_it_is_closed_on() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        engine.set_side_panel_off_by_default("a");
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        open_tab(&app, &window, "https://elsewhere.example/");
+        own_panel_page(&engine, &app, &one, "panel.html");
+        own_panel_page(&engine, &app, &two, "panel.html");
+        switch_to(&app, &window, &one);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        switch_to(&app, &window, &two);
+        assert!(
+            showing(&app, &window),
+            "the same page shows on the second tab"
+        );
+
+        close(&app, &window, by);
+        assert!(!showing(&app, &window));
+        switch_to(&app, &window, &one);
+        assert!(showing(&app, &window), "the first tab keeps its panel");
+        switch_to(&app, &window, &two);
+        assert!(
+            !showing(&app, &window),
+            "the tab it was closed on stays closed"
+        );
+        app.begin_shutdown();
+    }
+}
