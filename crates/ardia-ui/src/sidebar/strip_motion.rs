@@ -84,7 +84,7 @@ impl Toggle {
     }
 
     pub fn running(&self, now: Instant) -> bool {
-        progress(self.start, now, TOGGLE) < 1.0
+        self.from != self.to && progress(self.start, now, TOGGLE) < 1.0
     }
 }
 
@@ -736,6 +736,8 @@ mod tests {
         assert_eq!((open, width), (0.0, 50.0));
         let (open, width) = m.group("g", true, 400.0, now + TOGGLE, false);
         assert_eq!((open, width), (1.0, 400.0));
+        assert_eq!(m.group("g", false, 50.0, now + TOGGLE, true), (0.0, 50.0));
+        assert!(!m.running(now + TOGGLE));
     }
 
     #[test]
