@@ -243,3 +243,59 @@ fn a_panel_turned_on_for_some_tabs_closes_only_on_the_tab_it_is_closed_on() {
         app.begin_shutdown();
     }
 }
+
+#[test]
+fn opening_the_panel_again_brings_the_default_page_back_on_the_tab_it_was_closed_on() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        switch_to(&app, &window, &one);
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        switch_to(&app, &window, &two);
+        switch_to(&app, &window, &three);
+        assert!(showing(&app, &window));
+
+        close(&app, &window, by);
+        switch_to(&app, &window, &two);
+        assert!(!showing(&app, &window));
+        app.toggle_side_panel(window.clone(), "a".into());
+        show(&app, &window);
+        assert!(showing(&app, &window), "the toolbar button opens it again");
+        switch_to(&app, &window, &three);
+        assert!(
+            showing(&app, &window),
+            "the default page is open again on the tab it was closed on"
+        );
+        app.begin_shutdown();
+    }
+}
+
+#[test]
+fn closing_the_panel_right_after_a_tab_switch_closes_the_page_it_shows() {
+    let engine = Arc::new(MockBrowserEngine::started());
+    let app = coordinator(&engine);
+    let window = main_window(&app);
+    let one = open_tab(&app, &window, "https://one.example/");
+    let two = open_tab(&app, &window, "https://two.example/");
+    switch_to(&app, &window, &one);
+    app.toggle_side_panel(window.clone(), "a".into());
+    show(&app, &window);
+    assert!(showing(&app, &window));
+
+    app.dispatch(Action::ActivateTab { tab: two });
+    app.close_side_panel(window.clone());
+    show(&app, &window);
+    assert!(!showing(&app, &window));
+    switch_to(&app, &window, &one);
+    assert!(
+        !showing(&app, &window),
+        "the page it showed stays closed on the tab it was opened on"
+    );
+    app.begin_shutdown();
+}

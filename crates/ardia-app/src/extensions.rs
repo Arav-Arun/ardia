@@ -444,7 +444,7 @@ pub struct SidePanelEntry {
     pub hidden: bool,
     pub shown_tabs: std::collections::HashSet<TabId>,
     pub closed_tabs: std::collections::HashSet<TabId>,
-    pub closed_pages: std::collections::HashSet<String>,
+    pub closed_pages: std::collections::HashMap<String, std::collections::HashSet<TabId>>,
     pub cards: Vec<SidePanelCard>,
     pub synced_for: Option<TabId>,
     pub sync_queued: bool,
@@ -1573,13 +1573,23 @@ impl AppCoordinator {
             && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
         {
             entry.closed_tabs.remove(&tab);
-            entry.closed_pages.clear();
+            for (_, tabs) in entry.closed_pages.drain() {
+                entry.closed_tabs.retain(|closed| !tabs.contains(closed));
+            }
         }
         self.sync_side_panel(window);
     }
 
     pub(crate) fn close_side_panel_on_tab(&self, window: &WindowId) {
-        let tab = self.panel_page(window);
+        let shown = {
+            let bridge = self.bridge.lock();
+            bridge
+                .side_panels
+                .get(window)
+                .filter(|entry| !entry.hidden)
+                .and_then(|entry| entry.tab.clone())
+        };
+        let tab = shown.or_else(|| self.panel_page(window));
         let closing = tab.clone().or_else(|| {
             let bridge = self.bridge.lock();
             bridge
@@ -1609,15 +1619,18 @@ impl AppCoordinator {
             if !per_tab
                 && let Some(card) = entry.cards.iter().find(|card| card.owners.contains(&tab))
             {
-                entry.closed_pages.insert(card.url.clone());
+                entry
+                    .closed_pages
+                    .entry(card.url.clone())
+                    .or_default()
+                    .insert(tab.clone());
             }
             entry.shown_tabs.remove(&tab);
             entry.closed_tabs.insert(tab);
             let shows_closed_page = |id: &TabId| {
-                entry
-                    .cards
-                    .iter()
-                    .any(|card| card.owners.contains(id) && entry.closed_pages.contains(&card.url))
+                entry.cards.iter().any(|card| {
+                    card.owners.contains(id) && entry.closed_pages.contains_key(&card.url)
+                })
             };
             entry
                 .shown_tabs
@@ -1731,7 +1744,7 @@ impl AppCoordinator {
             .side_panels
             .get_mut(window)
             .is_some_and(|entry| {
-                let closed = entry.closed_pages.contains(&url);
+                let closed = entry.closed_pages.contains_key(&url);
                 if closed {
                     entry.shown_tabs.remove(&tab);
                 }
@@ -1810,7 +1823,7 @@ impl AppCoordinator {
             let mut dropped = Vec::new();
             entry.cards.retain(|card| {
                 let kept = card.engine_tab == opened
-                    || (!closed_pages.contains(&card.url)
+                    || (!closed_pages.contains_key(&card.url)
                         && card
                             .owners
                             .iter()
