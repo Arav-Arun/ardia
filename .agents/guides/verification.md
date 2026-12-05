@@ -49,6 +49,8 @@ Use `cua-driver` (install/update via `ardia skills install --auto`) from the sta
   - `get_window_state` downscales by default — pass `"max_image_dimension": 0` for native 2x pixels. Window captures run ~180 ms apart (cannot catch 50–260 ms flashes; use in-app marks/tests for sub-frame glitches).
   - Video recording requires a persistent MCP bridge (`cua-driver mcp`); CLI one-shots return focus immediately after each command.
 
+Cross-machine lease handoffs must use the host's filesystem and process IDs. Agent sandboxes can have private `/tmp` and PID namespaces, so start queued producers on the host and verify the grant from the consuming machine before delegating GUI work.
+
 ## System Accessibility Preferences
 
 For a system preference bridge, verify the actual macOS setting both before launch and while the app is running. A test that calls a GPUI setter or shell effect directly does not prove the bridge. Register the observer before reading the initial value so a change cannot fall between the snapshot and subscription. Prefer an idle test Mac for preference changes and restore its original settings after the run.
