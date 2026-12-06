@@ -9,6 +9,7 @@ use ardia_state::{Action, NewTab, ProfileId, ProfilePatch, TabId};
 use gpui::{Context, Window};
 use std::sync::Arc;
 
+use crate::content::nav_buttons::back_msgs;
 use crate::host::{DevToolsPanel, PageCommand, UtilityWindowKind};
 use crate::msg::{FindMsg, Msg, RenameTarget};
 use crate::pages::{OpenPlan, PageKind, plan_open};
@@ -152,6 +153,7 @@ impl BrowserWindowView {
             window,
             cx,
         );
+        self.note_fresh_tab(before.clone());
         let opened = self
             .host
             .store()
@@ -229,7 +231,14 @@ impl BrowserWindowView {
                 ardia_telemetry::counts::count("url_copies");
                 ardia_telemetry::counts::count("url_copies_of_selected_tabs");
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                self.notify_toast(format!("Copied {} Links", refs.len()), window, cx);
+                self.push_toast(
+                    crate::popovers::toast::copied(
+                        format!("Copied {} Links", refs.len()),
+                        ardia_state::store::now_ms(),
+                    ),
+                    window,
+                    cx,
+                );
             }
             return;
         }
@@ -248,16 +257,16 @@ impl BrowserWindowView {
             if clean_url(&tab.url) != tab.url {
                 ardia_telemetry::counts::count("url_copies_cleaned");
             }
-            let message = if clean_url(&tab.url) != tab.url {
-                "Copied a clean link without trackers"
-            } else {
-                "Copied Current URL"
-            };
+            let message = crate::popovers::menu_items::copied_link_message(&tab.url);
             if !self
                 .host
                 .toast_copied_url(tab.id.clone(), message.to_owned())
             {
-                self.notify_toast(message, window, cx);
+                self.push_toast(
+                    crate::popovers::toast::copied(message, ardia_state::store::now_ms()),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -414,6 +423,7 @@ impl BrowserWindowView {
         };
         let profile = crate::bookmarks_bar::bookmark_profile(&root.profile_id);
         let store = self.host.store();
+        let mut looks = Vec::new();
         {
             let mut stack: Vec<(
                 Arc<ardia_state::groups::TabGroup>,
@@ -432,6 +442,9 @@ impl BrowserWindowView {
                 let Some(folder) = made else {
                     break;
                 };
+                if let Some(look) = ardia_state::groups::FolderLook::of(&at) {
+                    looks.push((folder.clone(), look));
+                }
                 let children: Vec<_> = state
                     .groups
                     .values()
@@ -459,6 +472,9 @@ impl BrowserWindowView {
                     }
                 }
             }
+        }
+        if !looks.is_empty() {
+            self.dispatch(Action::RememberFolderLooks { looks }, window, cx);
         }
         self.dispatch(Action::CloseGroup { group }, window, cx);
     }
@@ -560,7 +576,7 @@ impl BrowserWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab().is_some_and(|active| active.id == tab) {
+        if self.find_target().is_some_and(|target| target.id == tab) {
             return self.find_in(tab, find, window, cx);
         }
         let Some(state) = self.state.tab(tab.as_str()).map(|t| t.live.find.clone()) else {
@@ -690,6 +706,19 @@ impl BrowserWindowView {
         {
             for msg in crate::sidebar::sort_tabs::sort_messages(&self.state, &target, key) {
                 self.handle(msg, window, cx);
+            }
+            return;
+        }
+        if let Some(tab) = id.strip_prefix(crate::popovers::toast::NEW_TAB_ACTION) {
+            ardia_telemetry::counts::count("new_tab_notice_presses");
+            if self.state.tab(tab).is_some() {
+                self.dispatch(
+                    Action::ActivateTab {
+                        tab: TabId::new(tab),
+                    },
+                    window,
+                    cx,
+                );
             }
             return;
         }
@@ -961,8 +990,11 @@ impl BrowserWindowView {
                 }
             }
             Command::Back => {
-                if let Some(tab) = tab {
-                    send(self, Msg::Back(tab), window, cx);
+                if let Some(page) = active.as_ref() {
+                    let back_to_new_tab = self.host.back_to_new_tab(&page.id);
+                    for msg in back_msgs(&self.state, page, back_to_new_tab) {
+                        send(self, msg, window, cx);
+                    }
                 }
             }
             Command::Forward => {
@@ -1560,6 +1592,7 @@ impl BrowserWindowView {
             | Command::CaretBrowsing
             | Command::EmailPageLocation
             | Command::MinimizeAll
+            | Command::CaptureVisiblePage
             | Command::CaptureFullPage
             | Command::ArrangeInFront => self.host.run_app_command(window_id, id),
             Command::Undo
@@ -1633,10 +1666,7 @@ impl BrowserWindowView {
 
 impl BrowserWindowView {
     fn close_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = crate::sidebar::tab_switcher::row_to_close(
-            self.window_id.as_str(),
-            std::time::Instant::now(),
-        ) else {
+        let Some(tab) = crate::sidebar::tab_switcher::row_to_close(self.window_id.as_str()) else {
             return;
         };
         if self.state.split_of(tab.as_str()).is_some() {

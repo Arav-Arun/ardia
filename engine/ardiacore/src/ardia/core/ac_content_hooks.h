@@ -12,6 +12,10 @@
 
 class GURL;
 
+namespace base {
+class UnguessableToken;
+}
+
 namespace content {
 class BrowserContext;
 class DevToolsAgentHost;
@@ -31,6 +35,11 @@ bool ArdiaIsVisiblyCapturedByOthers(WebContents* contents);
 bool ArdiaMainFrameHandlesEnterPictureInPicture(WebContents* contents);
 
 DevToolsAgentHost* ArdiaDevToolsAgentHostForId(const std::string& id);
+
+void ArdiaUpdateSubresourceLoaderFactories(WebContents* contents);
+
+bool ArdiaIsCurrentDocument(RenderFrameHost* frame,
+                            const base::UnguessableToken& document);
 }
 
 namespace gfx {
@@ -69,6 +78,8 @@ enum ArdiaDragEnd {
 extern int g_ardia_drags_ended[kArdiaDragEndKinds];
 
 extern bool g_ardia_auto_picture_in_picture_off;
+
+extern bool g_ardia_pip_close_pauses_video;
 
 extern bool g_ardia_widevine_without_cdm;
 

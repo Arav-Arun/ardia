@@ -7,6 +7,10 @@
   const handlers = Object.create(null);
   const { stringify: toJSON, parse: fromJSON } = JSON;
   const apply = Reflect.apply;
+  const regExpExec = RegExp.prototype.exec;
+  const matchesPattern = function (text) {
+    return apply(regExpExec, this, [text]) !== null;
+  };
   const clock = window.performance;
   const eventTime = typeof Event === "function" &&
     Object.getOwnPropertyDescriptor(Event.prototype, "timeStamp")?.get;
@@ -1541,7 +1545,7 @@
     const hasAttribute = Element.prototype.hasAttribute;
     const getAttribute = Element.prototype.getAttribute;
     const getAttributeNS = Element.prototype.getAttributeNS;
-    const test = RegExp.prototype.test;
+    const test = matchesPattern;
     const includes = Array.prototype.includes;
     const sliceText = String.prototype.slice;
     const { hypot } = Math;
@@ -1556,7 +1560,10 @@
     const pageHost = location.hostname;
     const pageIsWeb = apply(test, /^https?:$/, [location.protocol]);
     const hostnameOf = getter(URL.prototype, "hostname");
-    const querySelector = Document.prototype.querySelector;
+    const urlHref = getter(URL.prototype, "href");
+    const querySelectorAll = Document.prototype.querySelectorAll;
+    const nodeListLength = typeof NodeList === "function" ? getter(NodeList.prototype, "length") : (list) => list.length;
+    const nodeListItem = typeof NodeList === "function" ? NodeList.prototype.item : function (i) { return this[i] ?? null; };
     const selectionOf = Document.prototype.getSelection;
     const collapsed = getter(Selection.prototype, "isCollapsed");
     const now = () => apply(dateNow, Date, []);
@@ -1565,7 +1572,7 @@
       if (name !== "a" && name !== "area") return null;
       if (namespace(el) === SVG) {
         const raw = apply(getAttribute, el, ["href"]) ?? apply(getAttributeNS, el, ["http://www.w3.org/1999/xlink", "href"]);
-        return raw === null ? "" : new URLCtor(raw, baseURI(el)).href;
+        return raw === null ? "" : urlHref(new URLCtor(raw, baseURI(el)));
       }
       if (!apply(hasAttribute, el, ["href"])) return "";
       return name === "a" ? anchorHref(el) : areaHref(el);
@@ -1615,11 +1622,20 @@
     const plainPress = (e) => !altKey(e) && !shiftKey(e) && !metaKey(e) && !ctrlKey(e);
     const siteKey = (e) => (peekOtherSites && isTop && pageIsWeb && plainPress(e) ? "site" : null);
     const withoutWww = (host) => (apply(test, /^www\./i, [host]) ? apply(sliceText, host, [4]) : host);
+    const plainAttribute = (el, name) => apply(getAttributeNS, el, [null, name]);
+    const baseTarget = () => {
+      const bases = apply(querySelectorAll, document, ["base"]);
+      const count = nodeListLength(bases);
+      for (let i = 0; i < count; i++) {
+        const base = apply(nodeListItem, bases, [i]);
+        const target = namespace(base) === XHTML ? plainAttribute(base, "target") : null;
+        if (target !== null) return target;
+      }
+      return "";
+    };
     const targetOf = (link) => {
-      const own = apply(getAttribute, link, ["target"]);
-      if (own !== null) return own;
-      const base = apply(querySelector, document, ["base[target]"]);
-      return base ? apply(getAttribute, base, ["target"]) || "" : "";
+      const own = plainAttribute(link, "target");
+      return own !== null ? own : baseTarget();
     };
     const replacesPage = (link) => apply(test, /^(_self|_top|_parent)?$/i, [targetOf(link)]);
     const otherSite = (url) => withoutWww(hostnameOf(new URLCtor(url))) !== withoutWww(pageHost);
@@ -1731,6 +1747,23 @@
         return false;
       }
     };
+    const matches = (pattern, text) => apply(regExpExec, pattern, [text]) !== null;
+    const appLink = (url) => !!url && matches(/^[a-z][a-z0-9+.-]*:/i, url) && !matches(/^(https?|javascript|about|data|blob|file|filesystem):/i, url);
+    const effectiveTarget = (link) => plainAttribute(link, "target") || baseTarget();
+    const keepsOpener = (link) => matches(/(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, plainAttribute(link, "rel") || "");
+    const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && matches(/^_blank$/i, effectiveTarget(link)) && !keepsOpener(link);
+    const noteAppLinkTab = (e, hit) => {
+      if (!hit || inEditable(hit.path)) return;
+      const link = hit.link;
+      apply(scheduleTimeout, window, [
+        guard(() => {
+          const url = linkUrl(link);
+          if (defaultPrevented(e) || !appLink(url) || plainAttribute(link, "download") !== null || !opensBlankWithoutOpener(link)) return;
+          send("appLinkTab", { url });
+        }),
+        0,
+      ]);
+    };
     const noteNewTabLink = (e, link, click) => {
       if (replacesPage(link)) return;
       const cancelled = defaultPrevented(e);
@@ -1745,6 +1778,7 @@
         siteClick = null;
         if (!e.isTrusted || button(e) !== 0 || altKey(e) || shiftKey(e) || metaKey(e) || ctrlKey(e)) return;
         const hit = linkAt(e);
+        noteAppLinkTab(e, hit);
         if (!peekable(hit)) return;
         const path = apply(composedPath, e, []);
         const forSite = !!site && timeStamp(e) === site.stamp && apply(includes, path, [site.link]);
@@ -1813,7 +1847,7 @@
       const openedByUser = (args) => {
         const raw = addressOf(args);
         if (!raw || !activated()) return;
-        const url = new URLCtor(raw, baseURI(document)).href;
+        const url = urlHref(new URLCtor(raw, baseURI(document)));
         if (apply(test, /^https?:/i, [url])) noteOpening(url);
       };
       const windowsSeen = new WeakSet();
@@ -1858,7 +1892,7 @@
     const requestAccess = NavigatorType && NavigatorType.prototype.requestMediaKeySystemAccess;
     if (typeof requestAccess === "function") {
       const protectedSystem = /^com\.(widevine\.alpha|microsoft\.playready|apple\.fps)/;
-      const { test } = RegExp.prototype;
+      const test = matchesPattern;
       const then = Promise.prototype.then;
       const GRACE_MS = 5000;
       const KEYS_GRACE_MS = 2000;
@@ -1869,6 +1903,7 @@
       let drmSent = false;
       let refused = "";
       let refusedStage = "";
+      let refusedAddress = "";
       const attempted = new Set();
       const grantedOnActivation = new WeakSet();
       const protectedKeys = new WeakMap();
@@ -1879,8 +1914,66 @@
         send("drm", { keySystem, stage });
       };
       const progressed = (m) => m.readyState >= 2 && m.currentTime > 0;
-      const anyProgressed = () => [...attempted, ...document.querySelectorAll("video, audio")].some(progressed);
+      const SHADOW_DEPTH = 8;
+      const shadowMediaIn = (root, depth, found) => {
+        if (depth > SHADOW_DEPTH) return found;
+        for (const el of root.querySelectorAll("*")) {
+          const inner = el.shadowRoot;
+          if (!inner) continue;
+          for (const m of inner.querySelectorAll("video, audio")) found.push(m);
+          shadowMediaIn(inner, depth + 1, found);
+        }
+        return found;
+      };
+      const shadowMedia = () => shadowMediaIn(document, 0, []);
+      const anyProgressed = () => [...attempted, ...document.querySelectorAll("video, audio"), ...shadowMedia()].some(progressed);
       const after = (ms, fn) => setTimeout(guard(fn), ms);
+      let pendingOffer = 0;
+      let pendingOfferAddress = "";
+      const cancelOffer = () => {
+        if (pendingOffer) clearTimeout(pendingOffer);
+        pendingOffer = 0;
+      };
+      const forgetRefusalElsewhere = () => {
+        if (refused && refusedAddress !== location.href) {
+          refused = "";
+          refusedStage = "";
+        }
+      };
+      const onAddressChange = () => {
+        forgetRefusalElsewhere();
+        if (pendingOffer && location.href !== pendingOfferAddress) cancelOffer();
+      };
+      const armOffer = (keySystem, stage) => {
+        onAddressChange();
+        if (pendingOffer) return;
+        watchShadowMediaPlaying();
+        pendingOfferAddress = location.href;
+        pendingOffer = after(GRACE_MS, () => {
+          pendingOffer = 0;
+          if (location.href === pendingOfferAddress && !anyProgressed()) needsProtectedPlayback(refused || keySystem, refusedStage || stage);
+        });
+      };
+      const watchedShadowMedia = new WeakSet();
+      const watchShadowPlaying = (m) => {
+        if (watchedShadowMedia.has(m)) return;
+        watchedShadowMedia.add(m);
+        m.addEventListener("playing", guard(cancelOffer));
+      };
+      const watchShadowMediaPlaying = guard(() => {
+        for (const m of shadowMedia()) watchShadowPlaying(m);
+      });
+      const shownVideo = (el) => {
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 1 && r.height > 1)) return false;
+        const style = getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && !(parseFloat(style.opacity) <= 0);
+      };
+      const isVideo = (m) => m.localName === "video";
+      const showsPlayer = guard(() => {
+        if (!(innerWidth > 1 && innerHeight > 1)) return false;
+        return [...document.querySelectorAll("video"), ...shadowMedia().filter(isVideo)].some(shownVideo);
+      });
       const stalled = (m) => !m.paused && !m.ended && !progressed(m);
       const judgeAttempt = (m) =>
         after(GRACE_MS, () => {
@@ -1908,25 +2001,29 @@
         const m = e.target;
         if (drmSent || !(m instanceof HTMLMediaElement)) return;
         if (e.type === "play") onAttempt(m);
+        else if (e.type === "playing") cancelOffer();
         else if (e.type === "encrypted" || e.type === "waitingforkey") onNeedsKey(m);
         else if (e.type === "error") onMediaError(m);
       };
-      const drmMediaEvents = ["play", "encrypted", "waitingforkey", "error"];
+      const drmMediaEvents = ["play", "playing", "encrypted", "waitingforkey", "error"];
       for (const type of drmMediaEvents) document.addEventListener(type, guard(onDrmMediaEvent), true);
       detachedMediaWatchers.push((m) => {
         for (const type of drmMediaEvents) m.addEventListener(type, guard(onDrmMediaEvent));
       });
+      addEventListener("pagehide", guard(cancelOffer));
+      addEventListener("popstate", guard(onAddressChange));
+      addEventListener("hashchange", guard(onAddressChange));
+      if (window.navigation && typeof window.navigation.addEventListener === "function") window.navigation.addEventListener("currententrychange", guard(onAddressChange));
       const onRefused = (keySystem, activated, stage) => {
         if (drmSent) return;
+        forgetRefusalElsewhere();
         if (!refused || (refusedStage === "access" && stage !== "access")) {
           refused = keySystem;
           refusedStage = stage;
+          refusedAddress = location.href;
         }
         for (const m of attempted) if (stalled(m)) judgeAttempt(m);
-        if (activated)
-          after(GRACE_MS, () => {
-            if (!anyProgressed()) needsProtectedPlayback(refused || keySystem, refusedStage || stage);
-          });
+        if (activated || (stage === "createMediaKeys" && isTop && showsPlayer())) armOffer(keySystem, stage);
       };
       const wrapped = asNative(requestAccess, (target, self, args) => {
         const result = apply(target, self, args);
@@ -2179,6 +2276,10 @@
   const NativeMutationObserver = window.MutationObserver;
   const after = (fn, ms) => apply(setTimer, window, [fn, ms]);
   const nextFrame = (fn) => apply(raf, window, [fn]);
+  const idleCallback = window.requestIdleCallback;
+  const THEME_IDLE_WAIT_MS = 1000;
+  const whenIdle = (fn) =>
+    typeof idleCallback === "function" ? apply(idleCallback, window, [fn, { timeout: THEME_IDLE_WAIT_MS }]) : fn();
   let metaMedia = [];
   let metaMediaKey = "";
   const watchMetaMedia = (queries, onChange) => {
@@ -2316,7 +2417,7 @@
     });
     for (const el of [document.documentElement, document.body])
       if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
-    for (const ms of [300, 1000, 3000]) after(scheduleTheme, ms);
+    for (const ms of [300, 1000, 3000]) after(() => whenIdle(scheduleTheme), ms);
   };
   onReady(startTheme);
   const resendTheme = () => {
@@ -2328,17 +2429,14 @@
   document.addEventListener("prerenderingchange", resendTheme);
   addEventListener("load", scheduleTheme);
   let scrollSampleQueued = false;
-  let scrollSampledAt = -Infinity;
   let scrolledPastTop = false;
   let scrollSettle = 0;
   let scrollSettled = false;
   const sampleScroll = guard((settled) => {
     if (!document.documentElement || (cachedMetaColor() && !lightMetaOnDarkPage)) return;
     const past = window.scrollY > 4;
-    const now = performance.now();
-    if (!settled && past === scrolledPastTop && now - scrollSampledAt < 150) return;
+    if (!settled && past === scrolledPastTop) return;
     scrolledPastTop = past;
-    scrollSampledAt = now;
     reportTheme();
   });
   const queueScrollSample = () => {
@@ -2353,14 +2451,16 @@
       }, 0),
     );
   };
-  const scrollTheme = () => {
+  const scrollTheme = (e) => {
     if (metaCache && !lightMetaOnDarkPage) return;
     apply(clearTimer, window, [scrollSettle]);
     scrollSettle = after(() => {
       scrollSettled = true;
       queueScrollSample();
     }, 150);
-    queueScrollSample();
+    const target = e && e.target;
+    const pageScrolled = target === document || target === document.documentElement || target === document.scrollingElement;
+    if (pageScrolled && window.scrollY > 4 !== scrolledPastTop) queueScrollSample();
   };
   addEventListener("scroll", scrollTheme, { passive: true, capture: true });
   addEventListener("resize", scheduleTheme);
@@ -2455,7 +2555,7 @@
     const [clientX, clientY, screenX, screenY] = ["clientX", "clientY", "screenX", "screenY"].map((n) => getter(MouseEvent.prototype, n));
     const width = getter(window, "innerWidth");
     const height = getter(window, "innerHeight");
-    const test = RegExp.prototype.test;
+    const test = matchesPattern;
     const { hypot } = Math;
     let linkDrag = null;
     document.addEventListener(
@@ -2546,7 +2646,7 @@
       },
     };
   };
-  const direction = scrollDirection();
+  let direction = scrollDirection();
   let scroller = null;
   let scrollTarget = null;
   let inputAt = -1e9;
@@ -2558,16 +2658,6 @@
     direction.undirected();
     noteInput();
   };
-  addEventListener(
-    "wheel",
-    (e) => {
-      direction.wheeled(e.deltaX, e.deltaY, e.ctrlKey);
-      noteInput();
-    },
-    { passive: true, capture: true },
-  );
-  for (const type of ["keydown", "mousedown", "touchstart"]) addEventListener(type, noteUndirectedInput, { passive: true, capture: true });
-  addEventListener("mousemove", (e) => e.buttons && noteUndirectedInput(), { passive: true, capture: true });
   const measureScroll = guard(() => {
     const target = scrollTarget;
     scrollTarget = null;
@@ -2580,15 +2670,36 @@
     const state = direction.scrolled(el.scrollTop, el.scrollHeight - el.clientHeight, innerHeight, now, now - inputAt < 1000, style.scrollSnapType, /^(vertical|sideways)/.test(style.writingMode));
     if (state) send("scroll", { state });
   });
-  addEventListener(
-    "scroll",
-    (e) => {
-      if (!scrollTarget) requestAnimationFrame(measureScroll);
-      scrollTarget = e.target;
-    },
-    { passive: true, capture: true },
-  );
-  addEventListener("resize", () => direction.resized(innerHeight, performance.now()));
+  const quiet = { passive: true, capture: true };
+  const directionListeners = [
+    ["wheel", (e) => (direction.wheeled(e.deltaX, e.deltaY, e.ctrlKey), noteInput()), quiet],
+    ["keydown", noteUndirectedInput, quiet],
+    ["mousedown", noteUndirectedInput, quiet],
+    ["touchstart", noteUndirectedInput, quiet],
+    ["mousemove", (e) => e.buttons && noteUndirectedInput(), quiet],
+    [
+      "scroll",
+      (e) => {
+        if (!scrollTarget) requestAnimationFrame(measureScroll);
+        scrollTarget = e.target;
+      },
+      quiet,
+    ],
+    ["resize", () => direction.resized(innerHeight, performance.now()), false],
+  ];
+  let directionListening = false;
+  handlers.scrollDirection = (on) => {
+    if (!on === !directionListening) return;
+    directionListening = !!on;
+    direction = scrollDirection();
+    scroller = null;
+    scrollTarget = null;
+    for (const [type, listener, options] of directionListeners)
+      on ? addEventListener(type, listener, options) : removeEventListener(type, listener, options);
+  };
+  const askScrollDirection = () => send("scrollDirectionAsk", {});
+  addEventListener("pageshow", (e) => e.isTrusted && e.persisted && askScrollDirection());
+  document.addEventListener("prerenderingchange", (e) => e.isTrusted && askScrollDirection());
 
   return receive;
 })

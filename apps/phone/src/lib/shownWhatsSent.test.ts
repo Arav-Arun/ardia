@@ -31,6 +31,7 @@ test("where sync is offered, What's Sent keeps its Mac lines, and only iPhone li
   const listed = (os: string, field: string) => shownWhatsSent(os, true).some((section) => section.items.some((item) => item.fields.includes(field)));
   assert.ok(listed("ios", "full_page_pdf_provided") && !listed("android", "full_page_pdf_provided"));
   assert.ok(listed("android", "scroll_capture_failed") && !listed("ios", "scroll_capture_failed"));
+  assert.ok(listed("ios", "pages_added_to_home_screen") && listed("android", "pages_added_to_home_screen"));
 });
 
 test("where sync isn't offered, Clear Browsing Data, About and the licences drop the Mac and the sync folder", () => {
@@ -56,10 +57,10 @@ test("only Android lists why Gemini Nano wasn't used", () => {
   assert.ok(!listed("ios"));
 });
 
-test("only Android's What's Sent lists the download notification counts, since iPhone posts no download notifications", () => {
+test("both phones' What's Sent list the download notification counts", () => {
   const fields = (os: string) => shownWhatsSent(os, false).flatMap((section) => section.items.flatMap((item) => item.fields));
-  assert.ok(fields("android").includes("download_notifications_opened"));
-  assert.ok(fields("android").includes("download_notification_cancels"));
-  assert.ok(!fields("ios").includes("download_notifications_opened"));
-  assert.ok(!fields("ios").includes("download_notification_cancels"));
+  for (const os of ["android", "ios"]) {
+    assert.ok(fields(os).includes("download_notifications_opened"));
+    assert.ok(fields(os).includes("download_notification_cancels"));
+  }
 });

@@ -19,7 +19,7 @@ mod paint_effects;
 mod underlay;
 mod visual_effect;
 
-pub use group::{CompositedGroup, PaintGroup, SceneBatch};
+pub use group::{CompositedGroup, LiftedGlassBacking, PaintGroup, SceneBatch};
 pub use paint_effects::{FadeEdge, FadeMask};
 pub(crate) use paint_effects::{FadeRamp, PaintTransform};
 
@@ -64,14 +64,23 @@ pub struct SceneSnapshot {
     paint_operations: Vec<PaintOperation>,
     animations: Vec<SpriteAnimation>,
     fallbacks: Vec<(usize, Vec<Primitive>)>,
+    group_frosts: Vec<(usize, Vec<Primitive>)>,
+}
+
+fn recorded_at(recorded: &[(usize, Vec<Primitive>)], index: usize) -> Option<Vec<Primitive>> {
+    recorded
+        .binary_search_by_key(&index, |(at, _)| *at)
+        .ok()
+        .map(|found| recorded[found].1.clone())
 }
 
 impl SceneSnapshot {
     fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
-        self.fallbacks
-            .binary_search_by_key(&index, |(at, _)| *at)
-            .ok()
-            .map(|found| self.fallbacks[found].1.clone())
+        recorded_at(&self.fallbacks, index)
+    }
+
+    fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
+        recorded_at(&self.group_frosts, index)
     }
 }
 
@@ -97,11 +106,15 @@ pub struct Scene {
     open_groups: Vec<group::OpenGroup>,
     adopted_native_views: Vec<PaintNativeView>,
     pub native_holes: Vec<(DrawOrder, Bounds<ScaledPixels>)>,
+    pub lifted_glass_backings: Vec<LiftedGlassBacking>,
+    lifted_glass: Vec<u64>,
     attached_in_order: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     paint_transform: Option<PaintTransform>,
     fade_ramps: SmallVec<[FadeRamp; 2]>,
     fallbacks: Vec<(usize, Vec<Primitive>)>,
+    group_frosts: Vec<(usize, Vec<Primitive>)>,
+    liquid_glass_paints: usize,
     capture: Option<Vec<Primitive>>,
 }
 
@@ -127,11 +140,15 @@ impl Scene {
         self.open_groups.clear();
         self.adopted_native_views.clear();
         self.native_holes.clear();
+        self.lifted_glass_backings.clear();
+        self.lifted_glass.clear();
         self.attached_in_order.clear();
         self.animations.clear();
         self.paint_transform = None;
         self.fade_ramps.clear();
         self.fallbacks.clear();
+        self.group_frosts.clear();
+        self.liquid_glass_paints = 0;
         self.capture = None;
     }
 
@@ -425,7 +442,7 @@ impl Scene {
     }
 
     pub fn insert_liquid_glass(&mut self, region: LiquidGlassRegion) {
-        self.insert_liquid_glass_or(region, None);
+        self.insert_liquid_glass_or(region, None, None);
     }
 
     pub fn insert_liquid_glass_with_fallback(
@@ -433,25 +450,55 @@ impl Scene {
         region: LiquidGlassRegion,
         fallback: Vec<Primitive>,
     ) {
-        self.insert_liquid_glass_or(region, Some(fallback));
+        self.insert_liquid_glass_or(region, Some(fallback.clone()), Some(fallback));
+    }
+
+    pub fn insert_liquid_glass_with_frosts(
+        &mut self,
+        region: LiquidGlassRegion,
+        fallback: Vec<Primitive>,
+        group_frost: Vec<Primitive>,
+    ) {
+        self.insert_liquid_glass_or(region, Some(fallback), Some(group_frost));
+    }
+
+    pub fn insert_liquid_glass_with_group_frost(
+        &mut self,
+        region: LiquidGlassRegion,
+        frost: Vec<Primitive>,
+    ) {
+        self.insert_liquid_glass_or(region, None, Some(frost));
     }
 
     fn insert_liquid_glass_or(
         &mut self,
         region: LiquidGlassRegion,
         fallback: Option<Vec<Primitive>>,
+        group_frost: Option<Vec<Primitive>>,
     ) {
         if region.visible_bounds().is_empty() {
             return;
         }
+        let index = self.paint_operations.len();
         if let Some(fallback) = fallback.clone() {
-            self.fallbacks.push((self.paint_operations.len(), fallback));
+            self.fallbacks.push((index, fallback));
+        }
+        if let Some(frost) = group_frost.clone() {
+            self.group_frosts.push((index, frost));
         }
         if !self.open_groups.is_empty() {
             let visible = region.visible_bounds();
-            let beneath = self.fallback_beneath_group(region.alpha, visible, fallback.as_ref());
+            let frost = group_frost.as_ref().or(fallback.as_ref());
+            let beneath = if self.backs_glass_in_open_group(&region) {
+                None
+            } else {
+                self.frost_over_group_paint(&underlay::GlassShape::of(&region), frost)
+                    .or_else(|| {
+                        self.fallback_beneath_group(region.alpha, visible, fallback.as_ref())
+                    })
+            };
             self.insert_native_into_group(beneath, |scene| {
-                scene.insert_liquid_glass_or(region, None)
+                scene.insert_liquid_glass_or(region, None, None)
             });
         } else if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
@@ -468,6 +515,11 @@ impl Scene {
         }
         self.paint_operations
             .push(PaintOperation::LiquidGlass(region));
+        self.liquid_glass_paints += 1;
+    }
+
+    pub(crate) fn liquid_glass_paints(&self) -> usize {
+        self.liquid_glass_paints
     }
 
     pub(crate) fn start_capture(&mut self) {
@@ -483,10 +535,11 @@ impl Scene {
     }
 
     fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
-        self.fallbacks
-            .binary_search_by_key(&index, |(at, _)| *at)
-            .ok()
-            .map(|found| self.fallbacks[found].1.clone())
+        recorded_at(&self.fallbacks, index)
+    }
+
+    fn group_frost_at(&self, index: usize) -> Option<Vec<Primitive>> {
+        recorded_at(&self.group_frosts, index)
     }
 
     fn places_fallback(
@@ -531,7 +584,13 @@ impl Scene {
         let content_mask = ContentMask {
             bounds: region.content_mask,
         };
-        for bounds in liquid_glass_cutouts(region.bounds, region.corner_radius) {
+        let cutouts = match region.triangle {
+            Some(corners) => {
+                visual_effect::triangle_cutouts(region.bounds, corners, region.visible_bounds())
+            }
+            None => liquid_glass_cutouts(region.bounds, region.corner_radius),
+        };
+        for bounds in cutouts {
             if bounds.intersects(&region.content_mask) {
                 self.native_views.push(PaintNativeView::cutout(
                     region.order,
@@ -668,9 +727,11 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
-                PaintOperation::LiquidGlass(region) => {
-                    self.insert_liquid_glass_or(*region, prev_scene.fallback_at(index))
-                }
+                PaintOperation::LiquidGlass(region) => self.insert_liquid_glass_or(
+                    *region,
+                    prev_scene.fallback_at(index),
+                    prev_scene.group_frost_at(index),
+                ),
                 PaintOperation::VisualEffect(region) => {
                     self.insert_visual_effect_or(region.clone(), prev_scene.fallback_at(index))
                 }
@@ -684,6 +745,7 @@ impl Scene {
             paint_operations: self.paint_operations,
             animations: self.animations,
             fallbacks: self.fallbacks,
+            group_frosts: self.group_frosts,
         }
     }
 
@@ -759,7 +821,8 @@ impl Scene {
                         .bounds;
                     region.corner_radius = transform.length(region.corner_radius);
                     let fallback = transform_fallback(self, snapshot.fallback_at(index));
-                    self.insert_liquid_glass_or(region, fallback);
+                    let group_frost = transform_fallback(self, snapshot.group_frost_at(index));
+                    self.insert_liquid_glass_or(region, fallback, group_frost);
                 }
                 PaintOperation::VisualEffect(region) => {
                     let mut region = region.clone();
@@ -1503,6 +1566,23 @@ pub enum BorderStyle {
     Solid = 0,
     /// A dashed border.
     Dashed = 1,
+    #[allow(missing_docs)]
+    Continuous = 2,
+}
+
+impl BorderStyle {
+    #[allow(missing_docs)]
+    pub const CONTINUOUS_EXTENT: f32 = if cfg!(target_vendor = "apple") {
+        1.528
+    } else {
+        1.
+    };
+    #[allow(missing_docs)]
+    pub const CONTINUOUS_EXPONENT: f32 = if cfg!(target_vendor = "apple") {
+        3.25
+    } else {
+        2.
+    };
 }
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
@@ -1785,6 +1865,8 @@ pub struct PaintNativeView {
     pub scales_by_layer: bool,
     #[allow(missing_docs)]
     pub hole_corner_radii: Corners<ScaledPixels>,
+    #[allow(missing_docs)]
+    pub round_visible_clip: bool,
 }
 
 impl PaintNativeView {
@@ -1809,6 +1891,7 @@ impl PaintNativeView {
             opacity: 1.,
             scales_by_layer: false,
             hole_corner_radii: Corners::default(),
+            round_visible_clip: false,
         }
     }
 
@@ -1874,6 +1957,9 @@ pub struct LiquidGlassRegion {
     pub group_id: Option<u64>,
     /// The native glass view's alpha, from 0 to 1. Regions with different alphas never merge.
     pub alpha: f32,
+    /// The corners of a triangle, in the unit space of the bounds, outside
+    /// which the glass is hidden. The corner radius is ignored when it is set.
+    pub triangle: Option<[[f32; 2]; 3]>,
 }
 
 #[allow(missing_docs)]
@@ -1977,6 +2063,7 @@ pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
+    outline: Option<std::sync::Arc<[PathCurve]>>,
     paint: PathPaint,
 }
 
@@ -2021,6 +2108,7 @@ impl PaintedPath {
             order: 0,
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
+            outline: Some(crate::device_outline(path.curves(), scale_factor)),
             paint,
         }
     }
@@ -2042,6 +2130,10 @@ impl PaintedPath {
         self.paint.bounds = tiles.bounds();
         self.paint.content_mask = content_mask;
         self.tiles = Rc::new(tiles);
+        self.outline = self
+            .outline
+            .as_deref()
+            .and_then(|curves| crate::moved_outline(curves, scale, translation));
         self
     }
 
@@ -2202,6 +2294,7 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id: None,
             alpha: 1.,
+            triangle: None,
         }
     }
 

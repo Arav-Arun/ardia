@@ -709,6 +709,20 @@ impl TestAppContext {
         self.test_window(window).hit_test_native_view(position)
     }
 
+    #[allow(missing_docs)]
+    pub fn take_woken_native_views(
+        &self,
+        window: AnyWindowHandle,
+    ) -> Vec<(crate::NativeViewId, crate::NativeViewId)> {
+        self.test_window(window).take_woken_native_views()
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_refuses_native_view_wakes(&self, window: AnyWindowHandle, refuses: bool) {
+        self.test_window(window)
+            .set_refuses_native_view_wakes(refuses);
+    }
+
     /// Returns a stream of notifications whenever the Entity is updated.
     pub fn notifications<T: 'static>(
         &mut self,
@@ -1088,6 +1102,11 @@ impl VisualTestContext {
             .test_window(self.window)
             .simulate_appearance_change(appearance);
         self.background_executor.run_until_parked();
+    }
+
+    #[allow(missing_docs)]
+    pub fn titlebar_double_clicks(&self) -> usize {
+        self.cx.test_window(self.window).titlebar_double_clicks()
     }
 
     /// Returns the bounds of the element with the given debug selector.

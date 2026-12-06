@@ -25,6 +25,7 @@ pub(crate) struct TestWindowState {
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
+    icon: Option<Arc<RgbaImage>>,
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     platform: Weak<TestPlatform>,
@@ -36,6 +37,8 @@ pub(crate) struct TestWindowState {
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
+    woken_native_views: Vec<(NativeViewId, NativeViewId)>,
+    refuses_native_view_wakes: bool,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
@@ -50,6 +53,7 @@ pub(crate) struct TestWindowState {
     insets: WindowInsets,
     insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     virtual_keyboard_requests: usize,
+    titlebar_double_clicks: usize,
     virtual_keyboard_dismissals: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -131,6 +135,7 @@ impl TestWindow {
             sprite_atlas,
             renderer,
             title: Default::default(),
+            icon: params.icon.clone(),
             edited: false,
             document_path: None,
             should_close_handler: None,
@@ -147,12 +152,15 @@ impl TestWindow {
             insets: WindowInsets::default(),
             insets_callback: None,
             virtual_keyboard_requests: 0,
+            titlebar_double_clicks: 0,
             virtual_keyboard_dismissals: 0,
             moved_callback: None,
             display_changed_callback: None,
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
+            woken_native_views: Vec::new(),
+            refuses_native_view_wakes: false,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
             key_down_before_native_view_callback: None,
@@ -214,8 +222,23 @@ impl TestWindow {
         true
     }
 
+    #[allow(missing_docs)]
+    pub fn icon(&self) -> Option<Arc<RgbaImage>> {
+        self.0.lock().icon.clone()
+    }
+
     pub fn take_commit_draw_requests(&self) -> usize {
         std::mem::take(&mut self.0.lock().commit_draw_requests)
+    }
+
+    #[allow(missing_docs)]
+    pub fn take_woken_native_views(&self) -> Vec<(NativeViewId, NativeViewId)> {
+        std::mem::take(&mut self.0.lock().woken_native_views)
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_refuses_native_view_wakes(&self, refuses: bool) {
+        self.0.lock().refuses_native_view_wakes = refuses;
     }
 
     pub fn take_presents(&self) -> usize {
@@ -277,6 +300,10 @@ impl TestWindow {
 
     pub fn virtual_keyboard_requests(&self) -> usize {
         self.0.lock().virtual_keyboard_requests
+    }
+
+    pub fn titlebar_double_clicks(&self) -> usize {
+        self.0.lock().titlebar_double_clicks
     }
 
     pub fn virtual_keyboard_dismissals(&self) -> usize {
@@ -519,6 +546,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().insets_callback = Some(callback);
     }
 
+    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {
+        self.0.lock().titlebar_double_clicks += 1;
+    }
+
     fn show_soft_keyboard(&self) {
         self.0.lock().virtual_keyboard_requests += 1;
     }
@@ -640,6 +671,11 @@ impl PlatformWindow for TestWindow {
 
     fn set_app_id(&mut self, _app_id: &str) {}
 
+    fn set_icon(&mut self, icon: Option<Arc<RgbaImage>>) -> bool {
+        self.0.lock().icon = icon;
+        true
+    }
+
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
         self.0.lock().background_appearance = background;
     }
@@ -666,6 +702,15 @@ impl PlatformWindow for TestWindow {
 
     fn set_native_view_corner_radius(&self, id: NativeViewId, radii: Corners<Pixels>) {
         self.0.lock().native_view_corner_radii.push((id, radii));
+    }
+
+    fn wake_native_view_behind(&self, id: NativeViewId, behind: NativeViewId) -> bool {
+        let mut state = self.0.lock();
+        if state.refuses_native_view_wakes {
+            return false;
+        }
+        state.woken_native_views.push((id, behind));
+        true
     }
 
     fn set_edited(&mut self, edited: bool) {
@@ -811,6 +856,23 @@ impl PlatformWindow for TestWindow {
 
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
         self.0.lock().key_down_before_native_view_callback = Some(callback);
+    }
+
+    fn set_deep_color(&self, deep_color: bool) {
+        let deep_color = cfg!(target_os = "macos") && deep_color;
+        let mut state = self.0.lock();
+        if state.deep_color == deep_color {
+            return;
+        }
+        if let Some(renderer) = &mut state.renderer
+            && let Err(error) = renderer.set_deep_color(deep_color)
+        {
+            log::error!(
+                "failed to switch the test renderer's deep color to {deep_color}: {error:#}"
+            );
+            return;
+        }
+        state.deep_color = deep_color;
     }
 
     fn on_hit_test_native_view(
