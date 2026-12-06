@@ -40,7 +40,7 @@ scripts unless noted. Errors fail the check; warnings are printed.
 | `flex-text-without-min-width` | error | `.flex_1()` text columns without `.min_w_0()` (the consent card and settings overlaps) |
 | `unwrap-on-io` | warning | `unwrap`/`expect` on file, IPC or parse results in app code |
 
-Rules from the GPUI skills (`~/.claude/skills/gpui-*`), each tagged with its source in its message and `metadata`:
+Rules from the GPUI agent skills (https://github.com/cnwzhu/gpui-skills), each tagged with its source in its message and `metadata`:
 
 | Rule | Level | Skill guideline |
 |------|-------|-----------------|
@@ -129,3 +129,18 @@ ARDIA_SCALE_SESSION_DIR=<copy of a data dir> cargo test -p ardia-ui --release --
 A new surface joins the gate as one more `interact(..)` call in `measure` with its budget. Run the session form on a
 copy of the profile that lags (never the live one) to see which interaction and which call site it is.
 
+
+## Native quit questions on macOS
+
+`scripts/gpui-checks.sh dialogs` runs `cargo test --locked -p ardia-app --test quit_question_attached` on macOS.
+It uses an attached GPUI application, the real AppKit quit warning and the coordinator's engine-event pump.
+It waits for the native window and its Quit and suppression controls, then ends that quit with
+`terminateUnanswered` from a native timer that also runs the shell pump. The alert must become invisible without an answer.
+A second case clicks Quit with suppression selected after the engine has ended its quit but before the
+coordinator pumps the end event; the app must stay open and keep the warning setting. Each case has a
+five-second native timer that fails the check and closes a stuck modal, so a regression cannot hang CI.
+
+Run it without `ARDIA_BACKGROUND`: background mode auto-cancels native alerts and cannot prove dismissal.
+The harness prohibits application activation without installing the background guard, so the native alert
+remains real. On Linux and Windows the `dialogs` step continues to run the GPUI refusal-dialog harness;
+that harness is compiled out on macOS and does not host the native quit warning.

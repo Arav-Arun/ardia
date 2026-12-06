@@ -89,20 +89,38 @@ fn bold() -> gpui::HighlightStyle {
 const REVEAL_COMMAND: &str = "settings:reveal:";
 const FILTER_COMMAND: &str = "settings:shortcutFilter:";
 
-fn listed_shortcut(id: &str) -> Option<(&'static str, bool)> {
+fn listed_shortcut(state: &ardia_state::BrowserState, id: &str) -> Option<(SharedString, bool)> {
     match id {
-        SWITCHER_FORWARD => Some((SWITCHER_FORWARD, true)),
-        SWITCHER_BACKWARD => Some((SWITCHER_BACKWARD, true)),
+        SWITCHER_FORWARD | SWITCHER_BACKWARD => Some((SharedString::from(id.to_owned()), true)),
         _ => ardia_state::commands::COMMANDS
             .iter()
             .find(|spec| spec.command.id() == id)
-            .map(|spec| (spec.command.id(), !spec.keys.is_empty())),
+            .map(|spec| {
+                (
+                    SharedString::new_static(spec.command.id()),
+                    !spec.keys.is_empty(),
+                )
+            })
+            .or_else(|| {
+                let at = keybindings::profile_shortcut_index(state, id)?;
+                Some((
+                    SharedString::from(id.to_owned()),
+                    at < ardia_state::shortcuts::PROFILE_SHORTCUTS,
+                ))
+            }),
     }
 }
 pub const SETTINGS_SIZE: [f32; 2] = [820.0, 640.0];
 pub const SETTINGS_MIN_SIZE: [f32; 2] = [720.0, 480.0];
 
 pub fn shortcut_of(keystroke: &Keystroke) -> Option<Shortcut> {
+    shortcut_of_on(ardia_state::shortcuts::Platform::current(), keystroke)
+}
+
+pub fn shortcut_of_on(
+    platform: ardia_state::shortcuts::Platform,
+    keystroke: &Keystroke,
+) -> Option<Shortcut> {
     let name = keystroke.key.as_str();
     let key = match name {
         "up" => Key::Up,
@@ -137,13 +155,18 @@ pub fn shortcut_of(keystroke: &Keystroke) -> Option<Shortcut> {
     if !(m.platform || m.control || m.alt || function_key) {
         return None;
     }
+    let (control, command) = if platform.is_mac() {
+        (m.control, m.platform)
+    } else {
+        (m.platform, m.control)
+    };
     Some(Shortcut::new(
         key,
         Modifiers {
-            control: m.control,
+            control,
             option: m.alt,
             shift: m.shift,
-            command: m.platform,
+            command,
             function: m.function && !function_key,
         },
     ))
@@ -174,6 +197,7 @@ pub struct SettingsWindowView {
     pub(crate) query: String,
     pub(crate) pane: Pane,
     pub(crate) sections: section_telemetry::SectionsSeen,
+    reported_pane: Option<&'static str>,
     pub(crate) recording: Option<SharedString>,
     pub(crate) sync_status: SyncStatus,
     pub(crate) sync: sync_sheets::SyncUi,
@@ -185,7 +209,7 @@ pub struct SettingsWindowView {
     pub(crate) profile: Option<ardia_state::ProfileId>,
     pub(crate) selected_result: usize,
     pub(crate) shortcut_search: Entity<TextInput>,
-    pub(crate) hovered_shortcut: Option<&'static str>,
+    pub(crate) hovered_shortcut: Option<SharedString>,
     pub(crate) key_searching: bool,
     pub(crate) theme_stop: usize,
     previewing: bool,
@@ -213,6 +237,7 @@ pub struct SettingsWindowView {
     profile_name_shown: String,
     pub(crate) shortcut_query: String,
     pub(crate) shortcut_filter: panes::ShortcutFilter,
+    pub(crate) shift_layer: ardia_state::shortcuts::ShiftLayer,
     history: PaneHistory,
     pub(crate) sub: subpages::SubState,
     flash: Option<&'static str>,
@@ -220,8 +245,9 @@ pub struct SettingsWindowView {
     flash_task: Option<gpui::Task<()>>,
     pub(crate) scroll: gpui::ScrollHandle,
     restoring_scroll: Option<(gpui::Pixels, Option<ardia_telemetry::Consent>)>,
-    backdrop: BackdropDriver,
+    pub(crate) backdrop: BackdropDriver,
     window_active: bool,
+    away: bool,
     holding_theme_key_look: bool,
     interceptor: Option<Subscription>,
     _store: StoreLink,
@@ -267,6 +293,10 @@ impl SettingsWindowView {
         let profile_name_focus = profile_name.read(cx).focus_handle(cx);
         let new_tab_focus = new_tab_url.read(cx).focus_handle(cx);
         let subscriptions = vec![
+            cx.observe_global::<keybindings::ActiveShiftLayer>(|this, cx| {
+                this.shift_layer = keybindings::shift_layer(cx);
+                cx.notify();
+            }),
             cx.on_blur(&profile_name_focus, window, |this, _, cx| {
                 this.commit_profile_name(cx)
             }),
@@ -274,6 +304,7 @@ impl SettingsWindowView {
                 this.save_new_tab_edit()
             }),
             cx.on_release(|this, cx| {
+                this.host.settings_pane_shown(None);
                 this.save_edits(cx);
                 crate::window::set_theme_key_look_hold(false, &mut this.holding_theme_key_look, cx);
             }),
@@ -288,7 +319,11 @@ impl SettingsWindowView {
                 this.sync(Topics::ALL, window, cx)
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                this.report_pane(window.is_window_active());
                 this.window_active = crate::window::looks_active(window);
+                if !window.is_window_active() {
+                    this.away = true;
+                }
                 this.sync_theme_key_look(cx);
                 if !window.is_window_active() {
                     this.stop_recording(cx);
@@ -340,6 +375,7 @@ impl SettingsWindowView {
             query: String::new(),
             pane: requested.as_ref().map_or(Pane::General, |d| d.pane),
             sections: section_telemetry::SectionsSeen::new(section_telemetry::claim_open_asked()),
+            reported_pane: None,
             recording: None,
             sync_status,
             sync: sync_sheets::SyncUi::default(),
@@ -379,6 +415,7 @@ impl SettingsWindowView {
             profile_name_shown: String::new(),
             shortcut_query: String::new(),
             shortcut_filter: panes::ShortcutFilter::All,
+            shift_layer: keybindings::shift_layer(cx),
             history: PaneHistory::default(),
             sub: subpages::SubState::default(),
             flash: None,
@@ -388,6 +425,7 @@ impl SettingsWindowView {
             restoring_scroll: None,
             backdrop: BackdropDriver::default(),
             window_active: crate::window::looks_active(window),
+            away: false,
             holding_theme_key_look: false,
             interceptor: None,
             _store: store,
@@ -427,7 +465,10 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) {
         self.stop_recording(cx);
-        self.drop_search(cx);
+        if !self.query.trim().is_empty() {
+            ardia_telemetry::counts::count("settings_searches_dropped");
+        }
+        self.drop_searches(cx);
         if self.automations.has_sheet() {
             automations::close_sheet(self, cx);
             window.focus(&self.focus, cx);
@@ -501,6 +542,14 @@ impl SettingsWindowView {
         &self.state
     }
 
+    pub fn search_text<'a>(&self, cx: &'a App) -> &'a str {
+        self.search.read(cx).text()
+    }
+
+    pub fn shortcut_search_text<'a>(&self, cx: &'a App) -> &'a str {
+        self.shortcut_search.read(cx).text()
+    }
+
     pub fn recording(&self) -> Option<&SharedString> {
         self.recording.as_ref()
     }
@@ -519,19 +568,45 @@ impl SettingsWindowView {
         self.blocker_outage_noted = outage;
     }
 
-    fn drop_search(&mut self, cx: &mut Context<Self>) {
+    pub fn reopen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let in_use = window.is_window_active() && !std::mem::take(&mut self.away);
+        if !in_use && self.drop_searches(cx) {
+            ardia_telemetry::counts::count("settings_reopens_cleared_search");
+            cx.notify();
+        }
+    }
+
+    fn drop_searches(&mut self, cx: &mut Context<Self>) -> bool {
+        let settings = self.drop_search(cx);
+        let shortcuts = self.drop_shortcut_search(cx);
+        let detail = subpages::drop_search(self, cx);
+        settings || shortcuts || detail
+    }
+
+    fn drop_shortcut_search(&mut self, cx: &mut Context<Self>) -> bool {
+        self.keyword_settle = None;
+        self.shortcut_search.update(cx, |input, cx| input.clear(cx));
+        !std::mem::take(&mut self.shortcut_query).is_empty()
+    }
+
+    fn drop_search(&mut self, cx: &mut Context<Self>) -> bool {
+        self.search.update(cx, |input, cx| input.clear(cx));
         if self.query.is_empty() {
-            return;
+            return false;
         }
-        if !self.query.trim().is_empty() {
-            ardia_telemetry::counts::count("settings_searches_dropped");
-        }
-        self.search
-            .update(cx, |input, cx| input.set_text("", false, cx));
         self.query.clear();
         self.selected_result = 0;
         self.previewing = false;
         self.preview_task = None;
+        true
+    }
+
+    fn report_pane(&mut self, active: bool) {
+        let shown = active.then(|| section_telemetry::section_id(self.pane));
+        if shown != self.reported_pane {
+            self.reported_pane = shown;
+            self.host.settings_pane_shown(shown);
+        }
     }
 
     pub fn go_to(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -936,6 +1011,7 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.away = false;
         match event {
             InputEvent::Changed { .. } => {
                 let started = self.query.trim().is_empty();
@@ -1431,6 +1507,7 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.away = false;
         match event {
             InputEvent::Changed { .. } => {
                 self.shortcut_query = input.read(cx).text().to_owned();
@@ -1554,11 +1631,6 @@ impl SettingsWindowView {
                 let Some(shortcut) = shortcut_of(&keystroke) else {
                     return;
                 };
-                let shortcut = keybindings::desktop_quit_modifiers(
-                    ardia_state::shortcuts::Platform::current(),
-                    &id,
-                    shortcut,
-                );
                 cx.stop_propagation();
                 let _ = view.update(cx, |view, cx| {
                     let before = view.hide_tabs_keys_here(&id);
@@ -1666,9 +1738,9 @@ impl SettingsWindowView {
             other if other.starts_with("settings:hoverShortcut:") => {
                 let rest = &other["settings:hoverShortcut:".len()..];
                 let next = match rest.split_once(':') {
-                    Some(("in", id)) => listed_shortcut(id).map(|(id, _)| id),
-                    Some(("out", id)) if self.hovered_shortcut == Some(id) => None,
-                    _ => self.hovered_shortcut,
+                    Some(("in", id)) => listed_shortcut(&self.state, id).map(|(id, _)| id),
+                    Some(("out", id)) if self.hovered_shortcut.as_deref() == Some(id) => None,
+                    _ => self.hovered_shortcut.clone(),
                 };
                 if next != self.hovered_shortcut {
                     self.hovered_shortcut = next;
@@ -1787,8 +1859,8 @@ impl SettingsWindowView {
                 if self.hide_tabs_keys_here(id).flatten().is_some() {
                     ardia_telemetry::counts::count("auto_hide_tabs_keys_cleared");
                 }
-                if let Some((id, has_default)) = listed_shortcut(id) {
-                    let id = id.to_owned();
+                if let Some((id, has_default)) = listed_shortcut(&self.state, id) {
+                    let id = id.to_string();
                     self.host.dispatch(if has_default {
                         Action::SetShortcut { id, shortcut: None }
                     } else {
@@ -1910,6 +1982,8 @@ impl SettingsWindowView {
                 {
                     ardia_telemetry::counts::count(destination.count_name());
                     self.arrive(destination, window, cx);
+                } else {
+                    self.reopen(window, cx);
                 }
                 window.focus(&self.focus, cx);
             }
@@ -2150,7 +2224,7 @@ impl SettingsWindowView {
                 p.text_secondary
             };
             let hover = p.row_hover;
-            let id = hit.id;
+            let id = hit.id.clone();
             div()
                 .id(SharedString::from(format!("settings-keys:{id}")))
                 .debug_selector(move || format!("settings-keys:{id}"))
@@ -2173,7 +2247,13 @@ impl SettingsWindowView {
                         .flex()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(primary)
-                        .child(div().flex_shrink(1.).min_w_0().truncate().child(hit.title))
+                        .child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .truncate()
+                                .child(hit.title.clone()),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -2280,6 +2360,14 @@ impl SettingsWindowView {
             .chain(&hit_listed.items)
             .nth(self.selected_result)
             .map(|item| item.key.clone());
+        let revision = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key_listed.revision.hash(&mut hasher);
+            hit_listed.revision.hash(&mut hasher);
+            hasher.finish()
+        };
+        let count = key_listed.items.len() + hit_listed.items.len();
         div()
             .id("settings-results")
             .flex_1()
@@ -2294,7 +2382,13 @@ impl SettingsWindowView {
             .gap(px(2.))
             .child(
                 crate::primitives::virtual_list::virtual_list(RESULTS_LIST, &handle)
-                    .items(key_listed.items.iter().chain(&hit_listed.items).cloned())
+                    .items_with(revision, count, |index| {
+                        if index < key_listed.items.len() {
+                            key_listed.items[index].clone()
+                        } else {
+                            hit_listed.items[index - key_listed.items.len()].clone()
+                        }
+                    })
                     .gap(2.)
                     .keep(selected)
                     .render(|index, _| match key_hits.get(index) {
@@ -2407,6 +2501,7 @@ impl SettingsWindowView {
 impl Render for SettingsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sections.track(self.pane);
+        self.report_pane(window.is_window_active());
         crate::profiled::profiled_root(
             ardia_profile::FrameSlot::Settings,
             self.render_root(window, cx),
@@ -2441,8 +2536,18 @@ impl SettingsWindowView {
         let blocks = panes::content(self);
         div()
             .id("settings-window")
+            .children(self.backdrop.fallback(window))
             .key_context("ArdiaWindow SettingsWindow")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|view, _: &gpui::MouseDownEvent, _, _| {
+                view.away = false;
+            }))
+            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, _| {
+                let held = event.keystroke.modifiers;
+                if !(held.platform || held.control) {
+                    view.away = false;
+                }
+            }))
             .size_full()
             .relative()
             .flex()
@@ -2529,6 +2634,14 @@ impl SettingsWindowView {
             .when(self.rename_sheet.is_some(), |this| {
                 this.child(panes::rename_sheet(self))
             })
+            .children(crate::window::caption_buttons::caption_buttons(
+                ardia_theme::layout::lights::SETTINGS_CENTER,
+                &p,
+                ardia_state::shortcuts::Platform::current(),
+                window.is_maximized(),
+                window.is_fullscreen(),
+                crate::window::caption_buttons::removes_the_window(),
+            ))
             .children(subpages::sheet(self, cx))
             .children(sync_sheets::sheet(self, cx))
             .child(self.people.clone())
@@ -2725,18 +2838,35 @@ mod tests {
 
     #[test]
     fn recorded_keys_become_shortcuts() {
-        let shortcut =
-            shortcut_of(&Keystroke::parse("cmd-shift-y").expect("parses")).expect("a shortcut");
-        assert_eq!(shortcut, Shortcut::parse_glyphs("⇧⌘Y").expect("parses"));
-        assert!(shortcut_of(&Keystroke::parse("y").expect("parses")).is_none());
-        assert!(shortcut_of(&Keystroke::parse("cmd-escape").expect("parses")).is_none());
+        use ardia_state::shortcuts::Platform;
+        let mac = |keys: &'static str| {
+            shortcut_of_on(Platform::Mac, &Keystroke::parse(keys).expect("parses"))
+        };
+        assert_eq!(mac("cmd-shift-y"), Shortcut::parse_glyphs("⇧⌘Y"));
+        assert!(mac("y").is_none());
+        assert!(mac("cmd-escape").is_none());
         assert_eq!(
-            shortcut_of(&Keystroke::parse("f5").expect("parses")),
+            mac("f5"),
             Some(Shortcut::new(Key::Function(5), Modifiers::NONE))
         );
-        assert_eq!(
-            shortcut_of(&Keystroke::parse("ctrl-alt-left").expect("parses")),
-            Shortcut::parse_glyphs("⌃⌥←")
-        );
+        assert_eq!(mac("ctrl-alt-left"), Shortcut::parse_glyphs("⌃⌥←"));
+    }
+
+    #[test]
+    fn on_windows_and_linux_ctrl_records_as_the_primary_modifier_the_labels_show() {
+        use ardia_state::shortcuts::Platform;
+        for platform in [Platform::Windows, Platform::Linux] {
+            let desktop = |keys: &'static str| {
+                shortcut_of_on(platform, &Keystroke::parse(keys).expect("parses"))
+            };
+            assert_eq!(desktop("ctrl-shift-y"), Shortcut::parse_glyphs("⇧⌘Y"));
+            assert_eq!(desktop("super-alt-left"), Shortcut::parse_glyphs("⌃⌥←"));
+            let recorded = desktop("ctrl-,").expect("a shortcut");
+            assert_eq!(recorded.format(platform), "Ctrl+,");
+            assert_eq!(
+                crate::keybindings::keystroke_on(platform, &recorded).as_deref(),
+                Some("ctrl-,")
+            );
+        }
     }
 }

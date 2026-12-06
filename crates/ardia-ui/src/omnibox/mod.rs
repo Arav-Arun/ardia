@@ -250,6 +250,7 @@ pub struct CommandPanel {
     remote: Vec<String>,
     remote_sites: Vec<(String, String)>,
     remote_for: String,
+    remote_round: u64,
     typed: String,
     edited: bool,
     completion: String,
@@ -464,6 +465,7 @@ impl CommandPanel {
             remote: Vec::new(),
             remote_sites: Vec::new(),
             remote_for: String::new(),
+            remote_round: 0,
             typed: String::new(),
             edited: false,
             completion: String::new(),
@@ -513,6 +515,14 @@ impl CommandPanel {
         self.selected_index() > 0 && !self.idle()
     }
 
+    pub fn is_clean(&self, cx: &gpui::App) -> bool {
+        self.add_menu.is_none()
+            && !self.previewing()
+            && self.scope.is_none()
+            && self.completion.is_empty()
+            && self.input.read(cx).text().is_empty()
+    }
+
     pub fn idle(&self) -> bool {
         self.new_tab.is_some() && self.scope.is_none() && self.typed.trim().is_empty()
     }
@@ -541,6 +551,7 @@ impl CommandPanel {
         self.provider_enter = None;
         self.remote_sites.clear();
         self.remote_for.clear();
+        self.remote_round = self.remote_round.wrapping_add(1);
         self.shown_rows_key = None;
         self.waiting_rows = None;
         self.hosts = None;
@@ -784,11 +795,13 @@ impl CommandPanel {
                 engines: &engines,
                 hosts: &hosts,
                 providers: &keywords,
+                hosts_sorted: true,
             };
             if let Some(scope) = keyword_scope(&by_space.keyword, &sources) {
                 self.scope = Some(scope);
                 self.scope_from = by_space.from;
                 self.typed.clear();
+                self.forget_remote();
                 self.edited = true;
                 self.input
                     .update(cx, |input, cx| input.set_text("", false, cx));
@@ -801,6 +814,9 @@ impl CommandPanel {
         self.split_from = state
             .active_tab(window.as_str())
             .is_some_and(|t| !t.url.is_empty());
+        if !self.remote_fits_typed() || self.remote_request(state, window).is_none() {
+            self.forget_remote();
+        }
         let prevent = deleting || inserted_many(&before, &self.typed);
         self.rebuild(state, window, prevent, now, &indexed, cx);
     }
@@ -832,6 +848,7 @@ impl CommandPanel {
                 engines: &engines,
                 hosts: &hosts,
                 providers: &keywords,
+                hosts_sorted: true,
             };
             offered_site_search(&self.typed, &completion, &sources)
         } else {
@@ -986,8 +1003,7 @@ impl CommandPanel {
         let sections = self.provider_sections();
         options.providers = &sections;
         options.extensions = &self.extensions;
-        let remote_fresh = self.remote_for == self.remote_key();
-        if remote_fresh {
+        if self.remote_fits_typed() {
             options.remote = &self.remote;
             if self.scope.is_none() {
                 options.remote_sites = &self.remote_sites;
@@ -1035,17 +1051,8 @@ impl CommandPanel {
     }
 
     pub fn step(&mut self, delta: i32) {
-        let count = self.result.items.len();
-        if count == 0 {
-            self.selected = None;
-            return;
-        }
-        let next = match self.selected {
-            None if delta > 0 => 0,
-            None => count - 1,
-            Some(at) => (at as i32 + delta).rem_euclid(count as i32) as usize,
-        };
-        self.selected = Some(next);
+        self.selected =
+            crate::primitives::list::wrapped_step(self.selected, self.result.items.len(), delta);
     }
 
     pub fn select(&mut self, index: usize, cx: &mut gpui::App) {
@@ -1116,6 +1123,7 @@ impl CommandPanel {
         self.scope_from = from;
         self.typed.clear();
         self.completion.clear();
+        self.forget_remote();
         self.edited = true;
         self.input
             .update(cx, |input, cx| input.set_text("", false, cx));
@@ -1132,6 +1140,7 @@ impl CommandPanel {
         cx: &mut gpui::App,
     ) {
         self.scope = None;
+        self.forget_remote();
         if let Some(text) = restore {
             self.typed = text;
             self.edited = true;
@@ -1539,6 +1548,19 @@ impl CommandPanel {
         format!("{scope}\n{}", self.typed.trim())
     }
 
+    fn remote_fits_typed(&self) -> bool {
+        let key = self.remote_key();
+        let Some((asked_scope, asked)) = self.remote_for.split_once('\n') else {
+            return false;
+        };
+        let Some((scope, typed)) = key.split_once('\n') else {
+            return false;
+        };
+        asked_scope == scope
+            && !typed.is_empty()
+            && (typed.starts_with(asked) || asked.starts_with(typed))
+    }
+
     pub fn remote_request(
         &self,
         state: &BrowserState,
@@ -1576,22 +1598,75 @@ impl CommandPanel {
         Some((profile, url, self.remote_key()))
     }
 
+    pub fn begin_remote(&mut self, state: &BrowserState, window: &WindowId) -> Option<RemoteAsk> {
+        self.remote_round = self.remote_round.wrapping_add(1);
+        let (profile, url, key) = self.remote_request(state, window)?;
+        Some(RemoteAsk {
+            profile,
+            url,
+            key,
+            round: self.remote_round,
+        })
+    }
+
     pub fn take_remote(
         &mut self,
-        key: &str,
-        body: &str,
+        ask: &RemoteAsk,
+        body: Option<&str>,
         state: &BrowserState,
         window: &WindowId,
         now: i64,
         cx: &mut gpui::App,
     ) {
-        if !self.open || key != self.remote_key() {
+        if !self.open || ask.round != self.remote_round || ask.key != self.remote_key() {
             return;
         }
+        let Some(body) = body else {
+            self.drop_remote(state, window, now, cx);
+            return;
+        };
         let parsed = ardia_state::omnibox::engines::parse_remote_suggestions(body);
+        if parsed.queries.is_empty() && parsed.sites.is_empty() {
+            self.drop_remote(state, window, now, cx);
+            return;
+        }
         self.remote = parsed.queries;
         self.remote_sites = parsed.sites;
-        self.remote_for = key.to_owned();
+        self.remote_for = ask.key.clone();
+        self.rebuild_for_remote(state, window, now, cx);
+    }
+
+    fn forget_remote(&mut self) {
+        self.remote.clear();
+        self.remote_sites.clear();
+        self.remote_for.clear();
+    }
+
+    fn drop_remote(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        now: i64,
+        cx: &mut gpui::App,
+    ) {
+        if self.remote_for.is_empty() {
+            return;
+        }
+        let shown = self.remote_fits_typed();
+        self.forget_remote();
+        if shown {
+            self.rebuild_for_remote(state, window, now, cx);
+            self.show_waiting_rows(cx);
+        }
+    }
+
+    fn rebuild_for_remote(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        now: i64,
+        cx: &mut gpui::App,
+    ) {
         let held = held_key(&self.result.items, self.selected_index(), &self.typed);
         let indexed = self.index(state, window);
         let prevent = self.completion.is_empty();
@@ -1607,6 +1682,13 @@ impl CommandPanel {
             .as_ref()
             .map(|scope| format!("Search {}  ⇥", scope.name))
     }
+}
+
+pub struct RemoteAsk {
+    pub profile: ardia_state::ProfileId,
+    pub url: String,
+    pub key: String,
+    pub round: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

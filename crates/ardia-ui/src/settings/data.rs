@@ -102,10 +102,9 @@ pub enum SettingsCall {
         profile: ProfileId,
         origin: String,
     },
-    SetZoom {
+    ResetZoom {
         profile: ProfileId,
         host: String,
-        level: f64,
     },
     SetExtensionEnabled {
         profile: ProfileId,
@@ -162,7 +161,7 @@ impl SettingsCall {
             | SettingsCall::SetSiteSetting { profile, .. }
             | SettingsCall::ResetSite { profile, .. }
             | SettingsCall::ClearSiteData { profile, .. }
-            | SettingsCall::SetZoom { profile, .. }
+            | SettingsCall::ResetZoom { profile, .. }
             | SettingsCall::SetExtensionEnabled { profile, .. }
             | SettingsCall::ConfigureExtension { profile, .. }
             | SettingsCall::ReloadExtension { profile, .. }
@@ -208,7 +207,7 @@ impl SettingsCall {
                     SettingsQuery::SiteOrigins(p),
                 ]
             }
-            SettingsCall::SetZoom { .. } => vec![SettingsQuery::Zooms(p)],
+            SettingsCall::ResetZoom { .. } => vec![SettingsQuery::Zooms(p)],
             SettingsCall::SetExtensionEnabled { .. }
             | SettingsCall::ConfigureExtension { .. }
             | SettingsCall::ReloadExtension { .. }
@@ -533,7 +532,7 @@ pub fn card_input(id: Option<&str>, name: &str, month: Option<u32>, year: Option
     input
 }
 
-pub const SITE_SETTINGS: [(&str, &str); 17] = [
+pub const SITE_SETTINGS: [(&str, &str); 18] = [
     ("popups", "Pop-ups and redirects"),
     ("camera", "Camera"),
     ("microphone", "Microphone"),
@@ -541,6 +540,7 @@ pub const SITE_SETTINGS: [(&str, &str); 17] = [
     ("notifications", "Notifications"),
     ("sound", "Sound"),
     ("autoplay", "Autoplay"),
+    ("autoPictureInPicture", "Automatic Picture in Picture"),
     ("javascript", "JavaScript"),
     ("images", "Images"),
     ("clipboard", "Clipboard"),
@@ -1099,11 +1099,16 @@ mod tests {
         let shown = site_settings_of(&json!({
             "camera": {"value": "allow", "isDefault": false},
             "popups": {"value": "block", "isDefault": true},
-            "sensors": {"value": "allow", "isDefault": true}
+            "sensors": {"value": "allow", "isDefault": true},
+            "autoPictureInPicture": {"value": "block", "isDefault": false}
         }));
         assert_eq!(
             shown.iter().map(|s| s.label).collect::<Vec<_>>(),
-            vec!["Pop-ups and redirects", "Camera"]
+            vec![
+                "Pop-ups and redirects",
+                "Camera",
+                "Automatic Picture in Picture"
+            ]
         );
         assert_eq!(site_label("https://a.com"), "a.com");
         assert_eq!(effective_site_value("autoplay", "allow", true), "block");

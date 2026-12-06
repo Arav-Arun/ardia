@@ -112,6 +112,71 @@ pub fn pin_grid(count: usize, inner_width: f32, balanced: bool) -> (usize, f32) 
     (columns, width.max(0.0))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceScale {
+    pub interface: f32,
+    pub backing: f32,
+}
+
+impl DeviceScale {
+    pub fn of(c: &Chrome) -> Self {
+        DeviceScale {
+            interface: crate::scale::current(),
+            backing: f32::from_bits(c.ui.scale_bits),
+        }
+    }
+
+    pub fn bits(self) -> u64 {
+        (u64::from(self.interface.to_bits()) << 32) | u64::from(self.backing.to_bits())
+    }
+
+    fn usable(self) -> bool {
+        [self.interface, self.backing]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    }
+
+    pub fn drawn_pixels(self, points: f32) -> f32 {
+        let pixels = points * self.interface * self.backing;
+        (pixels.abs() - 0.5).ceil().copysign(pixels)
+    }
+
+    fn points_of(self, pixels: f32) -> f32 {
+        pixels / self.backing / self.interface
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridFit {
+    pub columns: usize,
+    pub width: f32,
+    pub gap: f32,
+    pub height: f32,
+}
+
+pub fn fitted_grid(count: usize, inner_width: f32, balanced: bool, scale: DeviceScale) -> GridFit {
+    let (columns, width) = pin_grid(count, inner_width, balanced);
+    let gap = sidebar::PINNED_TILE_GAP;
+    let height = sidebar::pinned_tile_height();
+    if !scale.usable() {
+        return GridFit {
+            columns,
+            width,
+            gap,
+            height,
+        };
+    }
+    let gap_pixels = scale.drawn_pixels(gap);
+    let room = scale.drawn_pixels(inner_width) - gap_pixels * (columns - 1) as f32;
+    let fitting = (room / columns as f32).floor().max(0.0);
+    GridFit {
+        columns,
+        width: scale.points_of(scale.drawn_pixels(width).min(fitting)),
+        gap: scale.points_of(gap_pixels),
+        height: scale.points_of(scale.drawn_pixels(height)),
+    }
+}
+
 pub(crate) fn top_app_look(
     look: TileLook,
     setting: SelectedTopApp,
@@ -207,8 +272,7 @@ fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
     }
     let (box_w, box_h) = row_look::TILE_STATUS_BOX;
     let (inset_x, inset_y) = row_look::TILE_STATUS_INSET;
-    let mute = ardia_state::mute::mute_state(c.state, tab);
-    let playing = tab.live.audible || mute.is_some();
+    let speaker = crate::sidebar::tab_row::speaker_glyph(c, tab);
     let pip = c.host.media_pip_open(&tab.id);
     let unread = tab_unread(&c.state.settings, tab);
     Some(
@@ -233,26 +297,23 @@ fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
                         )),
                 )
             })
-            .when(playing, |this| {
+            .when_some(speaker, |this, glyph| {
                 this.child(
-                    div()
-                        .absolute()
-                        .bottom(px(inset_y))
-                        .right(px(inset_x))
-                        .w(px(box_w))
-                        .h(px(box_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(
-                            if mute.is_some() {
-                                Icon::SpeakerSlash
-                            } else {
-                                Icon::Speaker
-                            },
-                            row_look::TILE_STATUS_SPEAKER,
-                            c.p.text_secondary,
-                        )),
+                    crate::sidebar::tab_row::speaker_badge(
+                        c,
+                        tab,
+                        crate::sidebar::tab_row::SpeakerBadge {
+                            id: "tile-mute",
+                            size: (box_w, box_h),
+                            radius: row_look::TILE_STATUS_RADIUS,
+                            backing: None,
+                        },
+                        icon(glyph, row_look::TILE_STATUS_SPEAKER, c.p.text_secondary)
+                            .into_any_element(),
+                    )
+                    .absolute()
+                    .bottom(px(inset_y))
+                    .right(px(inset_x)),
                 )
             })
             .when_some(unread, |this, unread| {
@@ -315,38 +376,39 @@ fn tile(
     let glass = c.look.glass;
     let bare = row_look::closed_top_app(c.state, tab);
     let radius = sidebar::PINNED_TILE_RADIUS;
+    let theme = icon_theme(c, tab);
     let selection = (active && !quiet).then(|| {
         let look = top_app_look(
-            selected_tile_look(icon_theme(c, tab), c),
+            selected_tile_look(theme, c),
             c.state.settings.shown_selected_top_app(),
             c.p,
         );
         if glass {
-            glass_ring(glass_selection(look), icon_theme(c, tab))
+            glass_ring(glass_selection(look), theme)
         } else {
             look
         }
     });
     let favicon = c.favicon(tab);
-    let backdrop = selection
-        .filter(|_| {
-            c.state.settings.shown_selected_top_app() == SelectedTopApp::Ring
-                && matches!(icon_theme(c, tab), IconTheme::Blur { .. })
-        })
-        .and_then(|look| {
-            c.host.pinned_backdrop(
-                &favicon,
-                crate::host::PinnedBackdrop {
-                    width,
-                    height: sidebar::pinned_tile_height(),
-                    radius,
-                    stroke: look.ring.map_or(0.0, |(_, stroke)| stroke),
-                    dark: p.dark,
-                    glass,
-                    scale: crate::primitives::cap_letter::RETINA_PIXELS_PER_POINT,
-                },
-            )
-        });
+    let blurred_ring = c.state.settings.shown_selected_top_app() == SelectedTopApp::Ring
+        && matches!(theme, IconTheme::Blur { .. });
+    if blurred_ring && !active && !quiet {
+        c.host.warm_pinned_backdrop(&favicon, p.dark);
+    }
+    let backdrop = selection.filter(|_| blurred_ring).and_then(|look| {
+        c.host.pinned_backdrop(
+            &favicon,
+            crate::host::PinnedBackdrop {
+                width,
+                height: sidebar::pinned_tile_height(),
+                radius,
+                stroke: look.ring.map_or(0.0, |(_, stroke)| stroke),
+                dark: p.dark,
+                glass,
+                scale: crate::primitives::cap_letter::RETINA_PIXELS_PER_POINT,
+            },
+        )
+    });
     let marks = row_look::row_marks(c.state, tab);
     let glyph = if quiet && c.state.settings.minimalism_pinned_icons != MinimalismPinnedIcons::Logos
     {
@@ -455,7 +517,9 @@ fn tile(
     let close_id = tab.id.clone();
     let drop_ctx = drops.clone();
     let double_click = refresh_shown(tab, active);
-    let defer_pick = c.layout.peek.is_some() && folder_press.is_none();
+    let defer_pick = (c.layout.peek.is_some()
+        || crate::sidebar::tab_row::shows_another_split(c, &tab.id))
+        && folder_press.is_none();
     let row = div()
         .id(row_id("tile", tab.id.as_str()))
         .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
@@ -469,6 +533,7 @@ fn tile(
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
         .rounded(px(radius))
+        .continuous_corners()
         .flex()
         .items_center()
         .justify_center()
@@ -495,7 +560,14 @@ fn tile(
             },
             |this, fill| {
                 if glass && !quiet {
-                    this.child(div().absolute().inset_0().rounded(px(radius)).bg(fill))
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(radius))
+                            .continuous_corners()
+                            .bg(fill),
+                    )
                 } else {
                     this.bg(fill)
                 }
@@ -527,7 +599,6 @@ fn tile(
                 Vec::new()
             };
             let drawn = backdrop.clone();
-            let theme = icon_theme(c, tab);
             this.when(
                 glass && c.state.settings.shown_selected_top_app() != SelectedTopApp::Outline,
                 |this| this.child(glass_hue(theme, width, radius, p.dark)),
@@ -537,6 +608,7 @@ fn tile(
                     .absolute()
                     .inset_0()
                     .rounded(px(radius))
+                    .continuous_corners()
                     .shadow(glow)
                     .map(|this| match drawn {
                         Some(image) => this.child(
@@ -558,6 +630,7 @@ fn tile(
                                 .absolute()
                                 .inset(px(0.5))
                                 .rounded(px(radius - 0.5))
+                                .continuous_corners()
                                 .border(px(width))
                                 .border_color(color),
                         )
@@ -616,8 +689,27 @@ fn tile(
                 cx,
             );
         })
-        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-            close_emit.send(Msg::CloseTab(close_id.clone()), window, cx)
+        .on_mouse_down(MouseButton::Middle, {
+            let emit = close_emit.clone();
+            let id = close_id.clone();
+            move |_, window, cx| emit.send(Msg::MiddlePressTab(id.clone()), window, cx)
+        })
+        .on_mouse_up(MouseButton::Middle, {
+            let emit = close_emit.clone();
+            let id = close_id.clone();
+            move |_, window, cx| {
+                emit.send(
+                    Msg::MiddleReleaseTab {
+                        tab: id.clone(),
+                        direct_close: true,
+                    },
+                    window,
+                    cx,
+                )
+            }
+        })
+        .on_mouse_up_out(MouseButton::Middle, move |_, window, cx| {
+            close_emit.send(Msg::MiddleCancelTab(close_id.clone()), window, cx)
         })
         .on_mouse_up(MouseButton::Left, |_, _, _| {
             crate::press_telemetry::note_press_released()
@@ -689,6 +781,22 @@ fn retired_backdrop_sweep(c: &Chrome) -> impl IntoElement {
     .size_0()
 }
 
+fn grid_rows(cells: Vec<AnyElement>, columns: usize) -> Vec<AnyElement> {
+    let mut cells = cells.into_iter().peekable();
+    let mut rows = Vec::new();
+    while cells.peek().is_some() {
+        rows.push(
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(sidebar::PINNED_TILE_GAP))
+                .children(cells.by_ref().take(columns.max(1)))
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
 fn gap_tile(width: f32) -> AnyElement {
     div()
         .flex_none()
@@ -749,6 +857,7 @@ fn folder_tile(
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
         .rounded(px(radius))
+        .continuous_corners()
         .when(glass, |this| {
             this.child(grouped_control_glass(
                 c.look,
@@ -908,6 +1017,7 @@ fn folder_drop_ring(c: &Chrome, head: &TabId, shown: f32) -> AnyElement {
         .right(px(-FOLDER_RING_OUTSET))
         .bottom(px(-FOLDER_RING_OUTSET))
         .rounded(px(sidebar::PINNED_TILE_RADIUS + FOLDER_RING_OUTSET))
+        .continuous_corners()
         .border(px(FOLDER_RING_WIDTH))
         .border_color(tokens.drop_mark)
         .bg(tokens.folder_drop_fill)
@@ -1001,7 +1111,9 @@ pub fn pinned_grid(
         .or_else(|| home.filter(|_| dragging.spot.is_none()))
         .map(|i| i.min(cells.len()));
     let total = cells.len() + usize::from(gap_at.is_some());
-    let (_, width) = pin_grid(total, inner_width, balanced);
+    let scale = DeviceScale::of(c);
+    let fit = fitted_grid(total, inner_width, balanced, scale);
+    let (columns, width) = (fit.columns, fit.width);
     let drops = DropContext::new(c);
     let heads: Vec<(TabId, bool)> = cells
         .iter()
@@ -1024,11 +1136,12 @@ pub fn pinned_grid(
     let target = GridTarget {
         window: c.window.id.as_str().to_owned(),
         emit: c.emit.clone(),
-        sidebar: c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w)),
+        sidebar: c.layout.shown_sidebar().map(|r| (r.x, r.w)),
         cells: cells.len(),
         home,
         inner: inner_width,
         balanced,
+        scale,
         heads: std::rc::Rc::new(heads),
         folders: c.state.settings.top_app_folders,
         can_folder,
@@ -1072,16 +1185,17 @@ pub fn pinned_grid(
     let resting = target.clone().aim_resting();
     div()
         .id("pinned-grid")
+        .debug_selector(|| "pinned-grid".into())
         .relative()
         .flex()
-        .flex_wrap()
+        .flex_col()
         .gap(px(sidebar::PINNED_TILE_GAP))
         .w(px(inner_width))
         .on_drag_move::<TabDrag>(move |event, window, cx| target.moved(event, window, cx))
         .child(resting)
         .child(retired_backdrop_sweep(c))
         .on_drop(move |drag: &TabDrag, window, cx| drop_ctx.drop(drag, window, cx))
-        .children(children)
+        .children(grid_rows(children, columns))
         .when(rings_moving, |this| {
             this.child(crate::sidebar::tab_row::frame_pump())
         })
@@ -1171,6 +1285,86 @@ mod tests {
         assert_eq!(pin_grid(5, 400., true).0, 3);
         assert_eq!(pin_grid(8, 400., true).0, 4);
         assert_eq!(pin_grid(3, 178., false).1, 55.0);
+    }
+
+    fn gpui_pixels(points: f32, scale: DeviceScale) -> f32 {
+        let pixels = (points * scale.interface) * scale.backing;
+        (pixels.abs() - 0.5).ceil().copysign(pixels)
+    }
+
+    #[test]
+    fn a_grid_row_fits_its_width_once_every_length_is_rounded_to_device_pixels() {
+        let mut overflows = Vec::new();
+        for backing in [1.0_f32, 2.0, 3.0] {
+            for percent in (80..=150).step_by(5) {
+                let scale = DeviceScale {
+                    interface: percent as f32 / 100.0,
+                    backing,
+                };
+                for quarter in 400..=1600 {
+                    let inner = quarter as f32 / 4.0;
+                    for count in 1..=8 {
+                        for balanced in [false, true] {
+                            let (_, width) = pin_grid(count, inner, balanced);
+                            let fit = fitted_grid(count, inner, balanced, scale);
+                            let row = fit.columns as f32 * gpui_pixels(fit.width, scale)
+                                + (fit.columns - 1) as f32
+                                    * gpui_pixels(sidebar::PINNED_TILE_GAP, scale);
+                            let shrunk = gpui_pixels(width, scale) - gpui_pixels(fit.width, scale);
+                            if row > gpui_pixels(inner, scale) || shrunk > 2.0 {
+                                overflows.push((backing, percent, inner, count, balanced));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            overflows.is_empty(),
+            "{} grids overflow or shrink past two device pixels, first {:?}",
+            overflows.len(),
+            overflows.first()
+        );
+    }
+
+    #[test]
+    fn a_grid_follows_gpuis_interface_then_backing_rounding_on_a_3x_display() {
+        let scale = DeviceScale {
+            interface: 0.85,
+            backing: 3.0,
+        };
+        let fit = fitted_grid(2, 150.0, false, scale);
+        let row =
+            2.0 * gpui_pixels(fit.width, scale) + gpui_pixels(sidebar::PINNED_TILE_GAP, scale);
+        assert!(
+            row <= gpui_pixels(150.0, scale),
+            "{row} px in a {} px grid",
+            gpui_pixels(150.0, scale)
+        );
+    }
+
+    #[test]
+    fn a_grid_at_100_percent_keeps_its_half_point_tiles() {
+        let fit = fitted_grid(
+            3,
+            178.0,
+            false,
+            DeviceScale {
+                interface: 1.0,
+                backing: 2.0,
+            },
+        );
+        assert_eq!((fit.columns, fit.width, fit.gap), (3, 55.0, 6.0));
+        let unknown = fitted_grid(
+            3,
+            178.0,
+            false,
+            DeviceScale {
+                interface: 1.0,
+                backing: 0.0,
+            },
+        );
+        assert_eq!((unknown.columns, unknown.width), (3, 55.0));
     }
 
     #[test]

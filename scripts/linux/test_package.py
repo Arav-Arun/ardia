@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import pathlib
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,6 +23,7 @@ def make_fake_engine(directory):
             (directory / name / 'en-US.pak').write_bytes(b'locale')
         else:
             (directory / name).write_bytes(b'runtime')
+    (directory / 'chrome').write_bytes(b'runtime ' + package.HAND_OFF_MARKER)
     (directory / 'chrome').chmod(0o755)
     return directory
 
@@ -60,6 +62,36 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                 self.assertFalse(any('ardia-ui' in name for name in names))
                 self.assertFalse(any('_metadata' in name for name in names))
                 self.assertFalse(any('extensions/ublock' in name for name in names))
+
+    def test_ships_the_browser_as_ardia_and_a_pre_rename_chrome_path_still_starts_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            (engine / 'chrome').write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n: "Ardia hand-off: "\n')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            archive = package.package(engine, app_lib, root / 'Ardia-0.2.50-linux-x64.tar.xz')
+            with tarfile.open(archive) as packed:
+                packed.extractall(root / 'unpacked', filter='data')
+            runtime = root / 'unpacked/ardia/lib/ardia'
+            self.assertEqual((runtime / 'ardia').read_text(), (engine / 'chrome').read_text())
+            relaunch = subprocess.run([str(runtime / 'chrome'), '--restore-last-session', 'two words'],
+                                      capture_output=True, text=True, timeout=30, cwd=root)
+            self.assertEqual(relaunch.returncode, 0, relaunch.stderr)
+            self.assertEqual(relaunch.stdout.splitlines(), [str((runtime / 'ardia').resolve()), '--restore-last-session', 'two words'])
+
+    def test_refuses_an_engine_without_the_second_launch_hand_off(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            engine = make_fake_engine(root / 'engine')
+            app_lib = root / 'libardia_app_host.so'
+            app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
+            (engine / 'chrome').write_bytes(b'x' * ((1 << 20) - 5) + b'Ardia hand-off')
+            with self.assertRaisesRegex(ValueError, 'no second-launch hand-off'):
+                package.package(engine, app_lib, root / 'old-engine.tar.xz')
+            self.assertFalse((root / 'old-engine.tar.xz').exists())
+            (engine / 'chrome').write_bytes(b'x' * ((1 << 20) - 5) + package.HAND_OFF_MARKER)
+            self.assertTrue(package.package(engine, app_lib, root / 'new-engine.tar.xz').is_file())
 
     def test_refuses_missing_app_lib_or_retired_ui_or_non_executable_plugin_host(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -181,6 +213,28 @@ class LinuxGpuiPackageTests(unittest.TestCase):
                     linux_formats.arch_missing_depends(root, pkgbuild)
             finally:
                 linux_formats.system_libraries = original
+
+    def test_the_deb_depends_on_the_gpu_libraries_chromium_and_gpui_load_at_runtime(self):
+        original = linux_formats.system_libraries
+        linux_formats.system_libraries = lambda runtime: (['libnss3.so', 'libgbm.so.1'], {'2.17'})
+        try:
+            with tempfile.TemporaryDirectory() as scratch:
+                packages = linux_formats.deb_depends(pathlib.Path(scratch))
+        finally:
+            linux_formats.system_libraries = original
+        for package in ('libegl1', 'libgl1', 'libgl1-mesa-dri', 'libvulkan1', 'mesa-vulkan-drivers | vulkan-icd'):
+            self.assertEqual(packages.count(package), 1, package)
+        self.assertEqual(packages[0], 'libc6 (>= 2.17)')
+        self.assertFalse(set(linux_formats.DEB_GPU_LOADED_AT_RUNTIME) & set(linux_formats.DEB_RECOMMENDS))
+
+    def test_the_rpm_requires_the_gpu_libraries_and_recommends_mesa_drivers(self):
+        unbundled = linux_formats.rpm_gpu_requires(['libEGL.so'])
+        for library in ('libEGL.so.1()(64bit)', 'libGL.so.1()(64bit)', 'libvulkan.so.1()(64bit)'):
+            self.assertIn(library, unbundled)
+        self.assertNotIn('libvulkan.so.1()(64bit)', linux_formats.rpm_gpu_requires(['libEGL.so', 'libvulkan.so.1']))
+        for driver in ('(Mesa-dri or mesa-dri-drivers)', '(libvulkan_lvp or mesa-vulkan-drivers)'):
+            self.assertIn(driver, linux_formats.RPM_RECOMMENDS)
+
 
 if __name__ == '__main__':
     unittest.main()

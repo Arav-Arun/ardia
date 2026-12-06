@@ -103,7 +103,7 @@ pub trait BrowserEngine {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>>;
+    ) -> Reply<Option<String>>;
     fn sleep_idle_profile(
         &self,
         profile: EngineProfileId,
@@ -149,6 +149,7 @@ pub trait BrowserEngine {
         _window: EngineWindowId,
         _tab: EngineTabId,
         _frame: Option<Rect>,
+        _holes: &[PageHole],
     ) -> EngineResult<()> {
         Err(EngineError::Unsupported(
             "placing tabs in app-owned windows",
@@ -208,6 +209,14 @@ pub trait BrowserEngine {
     fn autofill_prompt(&self, tab: EngineTabId) -> EngineResult<Option<AutofillPrompt>>;
     fn tab_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()>;
     fn tab_action(&self, tab: EngineTabId, action: TabAction) -> EngineResult<bool>;
+    fn adopt_offer(&self, window: EngineWindowId, offer: &str) -> EngineResult<EngineTabId> {
+        let _ = (window, offer);
+        Err(EngineError::Unsupported("adopt engine tabs"))
+    }
+    fn refuse_offer(&self, offer: &str) -> EngineResult<()> {
+        let _ = offer;
+        Err(EngineError::Unsupported("refuse engine tabs"))
+    }
     fn sleep_if_hidden(&self, tab: EngineTabId, seconds: f64) -> EngineResult<Vec<i32>>;
     fn sleep_if_unused(&self, tab: EngineTabId, seconds: f64) -> EngineResult<Vec<i32>> {
         self.sleep_if_hidden(tab, seconds)
@@ -794,6 +803,23 @@ assert.equal(listeners.size, 0);
         assert!(
             output.status.success(),
             "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn page_script_resists_url_href_and_regexp_exec_overrides() {
+        let test_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/page_script.test.mjs");
+        let output = std::process::Command::new("node")
+            .args(["--test"])
+            .arg(&test_path)
+            .output()
+            .expect("node runs page_script override regression tests");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }

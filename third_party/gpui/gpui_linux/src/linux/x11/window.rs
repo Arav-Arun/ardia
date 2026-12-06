@@ -377,6 +377,17 @@ pub(crate) fn xcb_flush(xcb: &XCBConnection) {
         .log_err();
 }
 
+fn net_wm_icon(image: &image::RgbaImage) -> Vec<u32> {
+    let mut data = Vec::with_capacity(2 + (image.width() * image.height()) as usize);
+    data.push(image.width());
+    data.push(image.height());
+    data.extend(image.pixels().map(|pixel| {
+        let [r, g, b, a] = pixel.0;
+        u32::from_le_bytes([b, g, r, a])
+    }));
+    data
+}
+
 pub(crate) fn check_reply<E, F, C>(
     failure_context: F,
     result: Result<VoidCookie<'_, C>, ConnectionError>,
@@ -807,16 +818,6 @@ impl X11WindowState {
             )?;
 
             if let Some(image) = params.icon {
-                // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html#id-1.6.13
-                let property_size = 2 + (image.width() * image.height()) as usize;
-                let mut property_data: Vec<u32> = Vec::with_capacity(property_size);
-                property_data.push(image.width());
-                property_data.push(image.height());
-                property_data.extend(image.pixels().map(|px| {
-                    let [r, g, b, a]: [u8; 4] = px.0;
-                    u32::from_le_bytes([b, g, r, a])
-                }));
-
                 check_reply(
                     || "X11 ChangeProperty32 for _NET_ICON_NAME failed.",
                     xcb.change_property32(
@@ -824,7 +825,7 @@ impl X11WindowState {
                         x_window,
                         atoms._NET_WM_ICON,
                         xproto::AtomEnum::CARDINAL,
-                        &property_data,
+                        &net_wm_icon(&image),
                     ),
                 )?;
             }
@@ -918,10 +919,18 @@ impl Drop for X11Window {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WmHintPropertyState {
-    // Remove = 0,
-    // Add = 1,
+    Add = 1,
     Toggle = 2,
+}
+
+fn zoom_hint(maximized_vertical: bool, maximized_horizontal: bool) -> WmHintPropertyState {
+    if maximized_vertical == maximized_horizontal {
+        WmHintPropertyState::Toggle
+    } else {
+        WmHintPropertyState::Add
+    }
 }
 
 impl X11Window {
@@ -1315,7 +1324,41 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
+    pub fn note_origin_at_pointer_event(&self, origin: Point<i32>) {
+        let moved = {
+            let mut state = self.state.borrow_mut();
+            let scale_factor = state.scale_factor;
+            let origin = origin.map(|f| px(f as f32 / scale_factor));
+            let moved = state.bounds.origin != origin;
+            state.bounds.origin = origin;
+            moved
+        };
+        if !moved {
+            return;
+        }
+        let callback = self.callbacks.borrow_mut().moved.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().moved = Some(fun);
+        }
+    }
+
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
+        let root = self.state.borrow().x_root_window;
+        let origin_request = self.xcb.translate_coordinates(self.x_window, root, 0, 0);
+        let gpu_size = query_render_extent(&self.xcb, self.x_window);
+        let origin_on_screen = get_reply(
+            || "X11 TranslateCoordinates to the root window failed.",
+            origin_request,
+        )
+        .and_then(|reply| {
+            anyhow::ensure!(
+                reply.same_screen,
+                "X11 window is not on its root window's screen."
+            );
+            Ok(Point::new(i32::from(reply.dst_x), i32::from(reply.dst_y)))
+        })
+        .log_err();
         let (is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
             let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
@@ -1323,15 +1366,18 @@ impl X11WindowStatePtr {
             let is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
-            } else {
-                state.bounds = bounds;
+            match origin_on_screen {
+                Some(origin) => {
+                    state.bounds = Bounds {
+                        origin: origin.map(|f| px(f as f32 / state.scale_factor)),
+                        size: bounds.size,
+                    };
+                }
+                None if is_resize => state.bounds.size = bounds.size,
+                None => state.bounds = bounds,
             }
 
-            let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
+            let gpu_size = gpu_size?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
@@ -1665,6 +1711,28 @@ impl PlatformWindow for X11Window {
         xcb_flush(&self.0.xcb);
     }
 
+    fn set_icon(&mut self, icon: Option<Arc<image::RgbaImage>>) -> bool {
+        let atom = self.0.state.borrow().atoms._NET_WM_ICON;
+        let sent = match icon {
+            Some(image) => check_reply(
+                || "X11 ChangeProperty32 for _NET_WM_ICON failed.",
+                self.0.xcb.change_property32(
+                    xproto::PropMode::REPLACE,
+                    self.0.x_window,
+                    atom,
+                    xproto::AtomEnum::CARDINAL,
+                    &net_wm_icon(&image),
+                ),
+            ),
+            None => check_reply(
+                || "X11 DeleteProperty for _NET_WM_ICON failed.",
+                self.0.xcb.delete_property(self.0.x_window, atom),
+            ),
+        };
+        xcb_flush(&self.0.xcb);
+        sent.log_err().is_some()
+    }
+
     fn set_app_id(&mut self, app_id: &str) {
         let mut data = Vec::with_capacity(app_id.len() * 2 + 2);
         data.extend(app_id.bytes()); // instance https://unix.stackexchange.com/a/494170
@@ -1742,11 +1810,17 @@ impl PlatformWindow for X11Window {
         .log_err();
     }
 
+    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
+        if is_resizable && !self.0.state.borrow().fullscreen {
+            self.zoom();
+        }
+    }
+
     fn zoom(&self) {
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
-            WmHintPropertyState::Toggle,
+            zoom_hint(state.maximized_vertical, state.maximized_horizontal),
             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
         )
@@ -2129,5 +2203,26 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_toggles_when_both_axes_agree_and_fills_a_half_maximized_window() {
+        assert_eq!(zoom_hint(true, true), WmHintPropertyState::Toggle);
+        assert_eq!(
+            zoom_hint(false, false),
+            WmHintPropertyState::Toggle,
+            "a second zoom before the state arrives still flips back server side"
+        );
+        assert_eq!(
+            zoom_hint(true, false),
+            WmHintPropertyState::Add,
+            "a window maximized only vertically fills both axes instead of swapping"
+        );
+        assert_eq!(zoom_hint(false, true), WmHintPropertyState::Add);
     }
 }

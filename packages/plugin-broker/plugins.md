@@ -791,7 +791,9 @@ Ardia never runs a plugin's program itself, with one exception for official plug
 - **Adopting an old install.** The program registry's `legacyInstalls` come from the pin's `legacyInstall` on a plugin
   (`{ "program": "ardia", "root": "Library/Application Support/Ardia/CLI", "current": "current" }`); `root` must be one
   of the known legacy app-data roots (`KNOWN_LEGACY_ROOTS` in `official-plugins.py`, `knownLegacyRoots` in Swift) and
-  `current` one file name. Native checks the exact old layout, walking from the home folder with no-follow checks on
+  `current` one file name. Each platform adopts from the folder its old installer used: `Library/Application Support/Ardia/CLI`
+  on macOS and `$XDG_DATA_HOME/ardia/cli` (when it is absolute) or `.local/share/ardia/cli` on Linux. The old CLI never
+  installed on Windows, so Windows adopts nothing. Native checks the exact old layout, walking from the home folder with no-follow checks on
   every folder: `<root>/<current>` is a link to a version folder beside it, and that folder's `bin/<program>` is a
   regular file. JS asks `legacyProgramsInstalled()` once per launch, which answers the owners found, and installs an
   always-on owner that isn't installed yet (only while control is on; an Off you chose is never overridden). Once the
@@ -1322,3 +1324,79 @@ the UI thread), `plugin_state_intent_refusals` against `plugin_state_intents`, `
 `plugin_net_fetches`, `plugin_url_refusals_open` and `plugin_url_refusals_group_create`
 (a plugin trying addresses it may not open), `program_link_failures` against `program_links`, and `program_after_update_quit_kills` against
 `program_after_update_quit_exits` (afterUpdate commands that ignore TERM at quit).
+
+The GPUI Linux host (x64; arm64 when built from source) looks for a statically linked `ardia-plugin-launcher`
+beside the application (or `../lib/ardia/ardia-plugin-launcher`; pass
+`--plugin-launcher` to `scripts/linux/package.py` to bundle it). The launcher
+reuses the plugin broker's Landlock and seccomp policy. Native sidecars also
+need a compatible bubblewrap (`ARDIA_PLUGIN_BWRAP`, `ardia-bwrap` beside the
+app, or `/usr/bin/bwrap`). A `.deb` or `.rpm` that bundles the launcher depends on
+`bubblewrap`; the tarball and AppImage use the system's `/usr/bin/bwrap`. Script hosts stay offline; native sidecars stay
+offline by default and, when granted `permissions.network`, receive IPv4/IPv6
+stream and datagram sockets with read-only resolver files. `socket(AF_UNIX, ...)`,
+`AF_PACKET`, and raw sockets stay denied, while `socketpair(AF_UNIX, ...)` for
+stream and seqpacket pairs stays allowed online and offline.
+
+Build the Linux launcher with
+`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --manifest-path packages/plugin-broker/Cargo.toml --target x86_64-unknown-linux-gnu --bin ardia-plugin-launcher`.
+
+The jail's seccomp filters build for x86-64 (`AUDIT_ARCH_X86_64`) and AArch64 (`AUDIT_ARCH_AARCH64`, `0xc00000b7`).
+Each filter kills any call from another architecture, including AArch32 calls on an arm64 kernel, and refuses x32
+calls. AArch64 uses the generic Linux syscall table, which has no `open`, `fork`, `vfork`, `creat`, `rename`, `unlink`,
+`mkdir`, `link`, `symlink`, `poll`, `select`, `epoll_wait`, `uselib`, `iopl` or `ioperm`, so those appear only in the
+x86-64 lists; on AArch64 the `*at` and `p*` calls are covered by the same rules. A unit test checks every AArch64
+number against `asm-generic/unistd.h`, and the `plugin-broker` CI job runs on both x64 and arm64 Linux. Linux release
+packages (and the pinned static bubblewrap) are still built for x64 only; build `ardia-plugin-launcher` with
+`--target aarch64-unknown-linux-gnu` for arm64.
+
+The GPUI Windows x64/arm64 host looks for `ardia-plugin-host.exe` beside
+`ardia.exe` (or `ARDIA_PLUGIN_HOST`), launches helpers inside an AppContainer
+named for the plugin and Ardia's data folder (so a scratch instance never shares a
+container, or its grants, with the normal one) and a Job Object (`KILL_ON_JOB_CLOSE`, UI restrictions, single
+process for script hosts) over an overlapped duplex named pipe passed via
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and grants network capabilities only to
+native sidecars with `permissions.network`. `.github/workflows/windows.yml` builds
+`ardia-plugin-host.exe` from `packages/plugin-broker` (statically linked CRT) and passes it to
+`scripts/windows/assemble-gpui.ps1 -PluginHost`, which copies it beside `ardia.exe`; a shippable build refuses to
+assemble without it, and the layout check, installer check and smoke test all require it.
+A sidecar shipped inside its plugin's folder runs with that folder's inherited read
+and execute grant, so its sibling files are readable to it; if the executable blocks
+inheritance, it gets its own read and execute grant. A sidecar has to be a native
+program: a script (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.wsf`, `.py` and the like,
+in any case) is refused before any grant is made, so name its interpreter first, as in
+`["powershell.exe", "-File", "bin/helper.ps1"]`. A command line over Windows' 32,767
+characters is refused before any grant too. An external sidecar
+installed below `Program Files`, `Program Files (x86)` or `%LOCALAPPDATA%\Programs`
+gets read and execute on its install folder; any other external program gets a grant
+on the executable alone, so files beside it stay unreadable unless they already grant
+AppContainer access.
+
+Programs on PATH and after-update steps run one shared state machine on every platform; only a thin seam differs
+(`plugins/os_fs.rs` for locks, `current`/`active` pointers and lease liveness, `programs/os.rs`, `after_update/os.rs`):
+
+- macOS and Linux keep `current`, `previous` and `active` as symlinks, link PATH entries as symlinks into
+  `<store>/<plugin>/current/…`, and run each after-update step as its own process group (TERM, then KILL, to the
+  whole group; `waitid` retries on `EINTR`).
+- Windows keeps `current`, `previous` and `active` as small pointer files written through a held folder handle. Each
+  PATH entry is a `<name>.cmd` launcher that reads `current` every time it runs and calls
+  `<store>\<plugin>\<version>\<path>`, so an update that keeps a program's path moves only the pointer and leaves its
+  launcher alone; an update that changes the path replaces the launcher. A launcher counts as Ardia's only when its
+  whole text is exactly what Ardia writes for its marked target, so a `<name>.cmd` someone else wrote is reported as
+  taken. Program paths need an `.exe`, `.com`, `.cmd` or `.bat` extension and only printable ASCII without `%`, `"`,
+  `^`, `&`, `|`, `<`, `>`, `!` or `:`, and an install whose program path breaks that is refused before anything
+  switches. A name that would hide one in `%SYSTEMROOT%`'s `System32`, `Wbem`, `WindowsPowerShell\v1.0` or `OpenSSH`
+  folders isn't linked, and neither is a name the bin folder already holds with another `PATHEXT` extension (a
+  `<name>.exe` beside `<name>.cmd` would win). Each launcher clears `ARDIA_VERSION`, refuses a `current` that isn't one
+  plain version folder name, and reaches the store through an ASCII path from its own folder, so a profile folder like
+  `C:\Users\José` works under any code page. Bin and store folders must be owned by this user with no access entry
+  letting another account change them. Each after-update step starts suspended, joins its own Job Object (killed when
+  Ardia exits), and is resumed only while quit hasn't begun, so stopping it ends everything it started. A Job Object has
+  no polite stop, so at quit every Windows step counts toward `program_after_update_quit_kills`, never
+  `program_after_update_quit_exits`.
+- A lease or claim records its process ID and that process's start (`pbi_start_tvsec.tvusec` on macOS, the creation
+  time from `GetProcessTimes` on Windows, the `/proc/<pid>/stat` start time on Linux). It holds while a live process
+  with that ID has exactly that start, so a reused PID never holds it and a wall-clock step can't make a live one look
+  stale. An older lease or claim without a recorded start holds while any live, non-zombie process has its PID.
+
+HTML `<WebView>` file pages (`page_view.rs`) still render only on macOS. Linux and Windows need an isolated engine page
+view with its own storage first; that is a separate engine follow-up.

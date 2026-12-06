@@ -25,6 +25,7 @@ pub(crate) struct TestWindowState {
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
+    icon: Option<Arc<RgbaImage>>,
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     platform: Weak<TestPlatform>,
@@ -52,6 +53,7 @@ pub(crate) struct TestWindowState {
     insets: WindowInsets,
     insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     virtual_keyboard_requests: usize,
+    titlebar_double_clicks: usize,
     virtual_keyboard_dismissals: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -133,6 +135,7 @@ impl TestWindow {
             sprite_atlas,
             renderer,
             title: Default::default(),
+            icon: params.icon.clone(),
             edited: false,
             document_path: None,
             should_close_handler: None,
@@ -149,6 +152,7 @@ impl TestWindow {
             insets: WindowInsets::default(),
             insets_callback: None,
             virtual_keyboard_requests: 0,
+            titlebar_double_clicks: 0,
             virtual_keyboard_dismissals: 0,
             moved_callback: None,
             display_changed_callback: None,
@@ -216,6 +220,11 @@ impl TestWindow {
         callback(RequestFrameOptions::default());
         self.0.lock().request_frame_callback = Some(callback);
         true
+    }
+
+    #[allow(missing_docs)]
+    pub fn icon(&self) -> Option<Arc<RgbaImage>> {
+        self.0.lock().icon.clone()
     }
 
     pub fn take_commit_draw_requests(&self) -> usize {
@@ -291,6 +300,10 @@ impl TestWindow {
 
     pub fn virtual_keyboard_requests(&self) -> usize {
         self.0.lock().virtual_keyboard_requests
+    }
+
+    pub fn titlebar_double_clicks(&self) -> usize {
+        self.0.lock().titlebar_double_clicks
     }
 
     pub fn virtual_keyboard_dismissals(&self) -> usize {
@@ -533,6 +546,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().insets_callback = Some(callback);
     }
 
+    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {
+        self.0.lock().titlebar_double_clicks += 1;
+    }
+
     fn show_soft_keyboard(&self) {
         self.0.lock().virtual_keyboard_requests += 1;
     }
@@ -653,6 +670,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
+
+    fn set_icon(&mut self, icon: Option<Arc<RgbaImage>>) -> bool {
+        self.0.lock().icon = icon;
+        true
+    }
 
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
         self.0.lock().background_appearance = background;

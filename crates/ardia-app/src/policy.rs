@@ -88,13 +88,20 @@ impl HostPolicy for AppPolicy {
         }
     }
 
-    fn handle_key(&self, window: EngineWindowId, event: &ardia_engine::KeyEvent) -> bool {
-        if !is_unmodified_escape(event) {
-            return false;
-        }
+    fn pre_handle_key(&self, window: EngineWindowId, event: &ardia_engine::KeyEvent) -> bool {
         self.coordinator
             .upgrade()
-            .is_some_and(|coordinator| coordinator.handle_unclaimed_escape(window))
+            .is_some_and(|coordinator| coordinator.take_linux_page_shortcut(window, event))
+    }
+
+    fn handle_key(&self, window: EngineWindowId, event: &ardia_engine::KeyEvent) -> bool {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return false;
+        };
+        if is_unmodified_escape(event) {
+            return coordinator.handle_unclaimed_escape(window);
+        }
+        coordinator.take_linux_unhandled_page_key(window, event)
     }
 
     fn window_should_close(&self, window: EngineWindowId) -> bool {
@@ -135,13 +142,18 @@ impl HostPolicy for AppPolicy {
 
     fn context_menu_items(
         &self,
-        _tab: EngineTabId,
+        tab: EngineTabId,
         target: &ardia_engine::ContextMenuTarget,
     ) -> Vec<ardia_engine::ContextMenuItem> {
         self.coordinator
             .upgrade()
-            .map(|coordinator| coordinator.context_menu_items_for(target))
+            .map(|coordinator| coordinator.context_menu_items_for(tab, target))
             .unwrap_or_default()
+    }
+
+    fn link_to_copy(&self, tab: EngineTabId, link: &str) -> Option<String> {
+        let _ = tab;
+        crate::webkit::link_menu::page_menu_link_copy(link)
     }
 
     fn run_context_menu(
@@ -200,6 +212,116 @@ pub fn popups_open_as_tabs_in(enabled: bool, front: Option<WindowKind>) -> bool 
 }
 
 impl AppCoordinator {
+    pub fn take_linux_page_shortcut(
+        &self,
+        engine_window: EngineWindowId,
+        event: &ardia_engine::KeyEvent,
+    ) -> bool {
+        if self.backend() != ardia_engine::EngineBackend::Linux {
+            return false;
+        }
+        if event.kind == ardia_engine::KeyEventKind::Up {
+            if let Some(released) = crate::linux_page_keys::released_modifier(event.key_code)
+                && let Some(mut bridge) = self.bridge.try_lock()
+            {
+                bridge.linux_page_holds.release(released);
+            }
+            return false;
+        }
+        self.run_linux_page_key(
+            engine_window,
+            event,
+            crate::linux_page_keys::keystrokes(event),
+            ardia_ui::keybindings::PageKeyReach::Reserved,
+        )
+    }
+
+    pub fn take_linux_unhandled_page_key(
+        &self,
+        engine_window: EngineWindowId,
+        event: &ardia_engine::KeyEvent,
+    ) -> bool {
+        if self.backend() != ardia_engine::EngineBackend::Linux
+            || event.kind != ardia_engine::KeyEventKind::Down
+        {
+            return false;
+        }
+        self.run_linux_page_key(
+            engine_window,
+            event,
+            crate::linux_page_keys::unhandled_keystrokes(event),
+            ardia_ui::keybindings::PageKeyReach::Unhandled,
+        )
+    }
+
+    fn run_linux_page_key(
+        &self,
+        engine_window: EngineWindowId,
+        event: &ardia_engine::KeyEvent,
+        keys: Vec<String>,
+        reach: ardia_ui::keybindings::PageKeyReach,
+    ) -> bool {
+        if self.focused_page_full_screen() || keys.is_empty() {
+            return false;
+        }
+        let Some(window) = self
+            .bridge
+            .try_lock()
+            .and_then(|bridge| bridge.windows.by_right(&engine_window).cloned())
+        else {
+            return false;
+        };
+        let state = self.store().snapshot();
+        let Some(kind) = state.window(window.as_str()).map(|shown| shown.kind) else {
+            return false;
+        };
+        let Some(command) = ardia_ui::keybindings::page_command_for_keys_on(
+            ardia_state::shortcuts::Platform::Linux,
+            &state,
+            &keys,
+            kind == WindowKind::LittleArdia,
+            reach,
+        )
+        .filter(|command| {
+            reach == ardia_ui::keybindings::PageKeyReach::Reserved
+                || !crate::linux_page_keys::chromium_keeps_unhandled(command)
+        }) else {
+            return false;
+        };
+        let Some(mut bridge) = self.bridge.try_lock() else {
+            return false;
+        };
+        let hold = bridge.linux_page_holds.take(event.modifiers);
+        drop(bridge);
+        ardia_telemetry::counts::count(match reach {
+            ardia_ui::keybindings::PageKeyReach::Reserved => "linux_page_shortcuts_taken",
+            ardia_ui::keybindings::PageKeyReach::Unhandled => {
+                "linux_page_unhandled_shortcuts_taken"
+            }
+        });
+        self.effect(crate::coordinator::ShellEffect::RunPageShortcut {
+            window,
+            command,
+            hold,
+        });
+        true
+    }
+
+    pub fn step_linux_page_hold(&self, hold: u64, step: crate::linux_page_keys::HoldStep) {
+        let mut bridge = self.bridge.lock();
+        match step {
+            crate::linux_page_keys::HoldStep::Activate { window_active } => {
+                bridge.linux_page_holds.activate(hold, window_active)
+            }
+            crate::linux_page_keys::HoldStep::Finish => bridge.linux_page_holds.finish(hold),
+        }
+    }
+
+    pub fn linux_page_keys_held(&self, binding: ardia_state::shortcuts::Modifiers) -> Option<bool> {
+        let held = self.bridge.try_lock()?.linux_page_holds.active()?;
+        Some(crate::linux_page_keys::switcher_keys_held(binding, held))
+    }
+
     pub fn handle_unclaimed_escape(&self, engine_window: EngineWindowId) -> bool {
         let state_window = {
             let Some(bridge) = self.bridge.try_lock() else {
@@ -438,10 +560,12 @@ impl AppCoordinator {
             | "forceReload" | "stop" | "copyUrl" | "copyUrlAsMarkdown" | "share" | "toggleMute"
             | "findInPage" | "zoomIn" | "zoomOut" | "zoomReset" | "devTools" | "toggleDevTools"
             | "viewSource" | "print" | "savePage" => tab.is_some(),
-            "capture" | "captureFullPage" => tab.is_some_and(|t| {
+            "capture" | "captureVisiblePage" | "captureFullPage" => tab.is_some_and(|t| {
                 crate::capture::captures_page(&t.url) && self.engine_tab(&t.id).is_some()
             }),
-            "back" => tab.is_some_and(|t| t.live.can_go_back),
+            "back" => {
+                tab.is_some_and(|t| ardia_ui::content::nav_buttons::history_of(state, t, self).back)
+            }
             "forward" => tab.is_some_and(|t| t.live.can_go_forward),
             "returnToPinnedUrl" => tab.is_some_and(|t| {
                 t.pinned_url.as_deref().is_some_and(|home| {
@@ -613,6 +737,79 @@ mod popup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn started_app(launch: &str) -> (std::sync::Arc<AppCoordinator>, WindowId) {
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch(launch),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.set_waker(|| {});
+        app.start();
+        let window = app
+            .store()
+            .snapshot()
+            .window_order
+            .first()
+            .cloned()
+            .expect("window");
+        (app, window)
+    }
+
+    fn go_back_enabled(app: &AppCoordinator, window: &WindowId) -> bool {
+        app.command_enabled_in(
+            &app.store().snapshot(),
+            Some(window),
+            &crate::menu_marks::MenuMarks::default(),
+            "back",
+            None,
+        )
+    }
+
+    #[test]
+    fn go_back_is_enabled_when_back_closes_a_shown_or_expanded_peek() {
+        let (app, window) = started_app("peek-back-menu");
+        let source = app
+            .dispatch_action(ardia_state::Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://source.example/".into()),
+                    ..ardia_state::actions::NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .expect("source tab");
+        assert!(!go_back_enabled(&app, &window));
+        let peek = app
+            .dispatch_action(ardia_state::Action::OpenPeek {
+                window: window.clone(),
+                url: "https://peek.example/article".into(),
+                source: Some(source),
+            })
+            .unwrap()
+            .tab
+            .expect("peek tab");
+        assert!(go_back_enabled(&app, &window));
+        app.dispatch_action(ardia_state::Action::PromotePeek {
+            window: window.clone(),
+        })
+        .unwrap();
+        let state = app.store().snapshot();
+        assert_eq!(
+            state.active_tab(window.as_str()).map(|t| t.id.clone()),
+            Some(peek.clone())
+        );
+        assert!(!state.tab(peek.as_str()).expect("expanded").live.can_go_back);
+        assert!(go_back_enabled(&app, &window));
+    }
 
     #[test]
     fn return_to_pinned_url_menu_command_uses_alias_aware_same_page() {

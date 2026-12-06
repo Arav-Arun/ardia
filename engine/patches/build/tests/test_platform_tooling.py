@@ -28,6 +28,7 @@ def module(name, path):
 target = module('target', BUILD / 'target_config.py')
 series = module('series', BUILD.parent / 'series.py')
 helium = module('helium', BUILD / '03-helium.py')
+chromium_pin = module('chromium_pin', BUILD / 'chromium-pin.py')
 ARDIA_THEME = REPO / 'engine/chromium/src/chrome/app/theme'
 LINUX_LOGOS = {f'chrome/app/theme/chromium/linux/product_logo_{size}.png': ARDIA_THEME / f'chromium/product_logo_{size}.png' for size in (24, 48, 64, 128, 256)}
 LINUX_LOGOS.update({f'chrome/app/theme/default_100_percent/chromium/linux/product_logo_{size}.png': ARDIA_THEME / f'default_100_percent/chromium/product_logo_{size}.png' for size in (16, 32)})
@@ -91,6 +92,30 @@ class RetireSeriesBaseTests(unittest.TestCase):
         sync = (BUILD / '01-sync.sh').read_text()
         self.assertLess(sync.index('retire-series-base.sh'), sync.index('gclient sync'))
         self.assertLess(sync.index('retire-series-base.sh'), sync.index('git -C src fetch'))
+
+class ChromiumPinTests(unittest.TestCase):
+    def test_pins_hold_a_full_commit(self):
+        self.assertRegex(chromium_pin.pinned_commit(), r'^[0-9a-f]{40}$')
+
+    def test_a_pin_without_a_commit_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = pathlib.Path(tmp, 'helium-pins.ini')
+            pins.write_text('[chromium]\nversion = 1.2.3.4\ncommit = 0312\n')
+            with self.assertRaises(SystemExit):
+                chromium_pin.pinned_commit(pins)
+
+    def test_the_peeled_commit_wins_for_an_annotated_tag(self):
+        direct, peeled = 'a' * 40, 'b' * 40
+        self.assertEqual(chromium_pin.tagged_commit(f'{direct}\trefs/tags/1.2.3.4\n{peeled}\trefs/tags/1.2.3.4^{{}}\n'), peeled)
+        self.assertEqual(chromium_pin.tagged_commit(f'{direct}\trefs/tags/1.2.3.4\n'), direct)
+        self.assertEqual(chromium_pin.tagged_commit(''), '')
+
+    def test_sync_checks_the_tag_before_and_the_checkout_after(self):
+        sync = (BUILD / '01-sync.sh').read_text()
+        self.assertLess(sync.index('chromium-pin.py" tagged'), sync.index('gclient sync'))
+        self.assertLess(sync.index('gclient sync'), sync.index('git -C src rev-parse HEAD'))
+        self.assertLess(sync.index('git -C src rev-parse HEAD'), sync.index('gclient runhooks'))
+
 
 class TargetTests(unittest.TestCase):
     def test_mac_defaults(self):
@@ -299,6 +324,17 @@ cp "$here/../external.h" "$src/shared/external.h"
         self.assertEqual((self.tree / 'shared/external.h').read_text(), 'replacement header\n')
         self.run_command('check')
 
+    def test_mac_delete_only_patch_does_not_skip_on_fuzzy_reverse_match(self):
+        original = 'topA\nshared\nremove this\nshared\nbottomA\nmiddle\ntopB\nshared\nshared\nbottomB\n'
+        (self.tree / 'value').write_text(original)
+        (self.here / 'mac.patch').write_text(
+            '--- a/value\n+++ b/value\n@@ -1,5 +1,4 @@\n topA\n shared\n-remove this\n shared\n bottomA\n')
+        self.run_command('capture-base', platform='mac')
+        self.run_command('apply', platform='mac')
+        self.assertEqual((self.tree / 'value').read_text(), original.replace('remove this\n', ''))
+        self.run_command('check', platform='mac')
+        self.assertIn('already applied mac.patch', self.run_command('apply', platform='mac').stdout)
+
     def test_mac_selection_and_separate_default_base(self):
         self.run_command('capture-base', platform='mac')
         self.run_command('apply', platform='mac')
@@ -375,6 +411,7 @@ class PackagingTests(unittest.TestCase):
                     (output / name / 'en-US.pak').write_bytes(b'locale')
                 else:
                     (output / name).write_bytes(b'runtime')
+            (output / 'chrome').write_bytes(b'runtime ' + packaging.HAND_OFF_MARKER)
             (output / 'chrome').chmod(0o755)
             (output / 'libEGL.so').write_bytes(b'library')
             app_lib = root / 'libardia_app_host.so'
@@ -420,6 +457,7 @@ class PackagingTests(unittest.TestCase):
                     (output / name).mkdir()
                 else:
                     (output / name).write_bytes(b'runtime')
+            (output / 'chrome').write_bytes(b'runtime ' + packaging.HAND_OFF_MARKER)
             (output / 'chrome').chmod(0o755)
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
@@ -451,6 +489,7 @@ class PackagingTests(unittest.TestCase):
                 (output / name / 'en-US.pak').write_bytes(b'locale')
             else:
                 (output / name).write_bytes(b'runtime')
+        (output / 'chrome').write_bytes(b'runtime ' + packaging.HAND_OFF_MARKER)
         (output / 'chrome').chmod(0o755)
         app_lib = root / 'libardia_app_host.so'
         app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
@@ -488,8 +527,8 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(oct((installed / 'lib/ardia/ardia-update').stat().st_mode & 0o777), oct(0o755))
                 self.assertEqual(oct((installed / 'lib/ardia/linux-update.pem').stat().st_mode & 0o777), oct(0o644))
                 self.assertEqual([path.name for path in (installed / 'lib').iterdir()], ['ardia'])
-                self.assertTrue((installed / 'lib/ardia/chrome').is_file())
-                self.assertTrue(os.access(installed / 'lib/ardia/chrome', os.X_OK))
+                self.assertTrue((installed / 'lib/ardia/ardia').is_file())
+                self.assertTrue(os.access(installed / 'lib/ardia/ardia', os.X_OK))
                 self.assertTrue((installed / 'lib/ardia/libardia_app.so').is_file())
                 self.assertFalse((installed / 'lib/ardia/ardia-ui').exists())
                 launcher = (installed / 'bin/ardia').read_text()
@@ -519,6 +558,7 @@ class PackagingTests(unittest.TestCase):
                 modes = {member.name: member.mode & 0o7777 for member in packed.getmembers() if not member.issym()}
             self.assertEqual({name: oct(mode) for name, mode in modes.items() if mode not in (0o644, 0o755)}, {})
             self.assertEqual(modes['ardia/lib/ardia/libardia_app.so'], 0o755)
+            self.assertEqual(modes['ardia/lib/ardia/ardia'], 0o755)
             self.assertEqual(modes['ardia/lib/ardia/chrome'], 0o755)
             self.assertEqual(modes['ardia/install.sh'], 0o755)
 
@@ -533,7 +573,7 @@ class PackagingTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             owners = [line for line in result.stdout.splitlines() if line.strip()]
-            self.assertTrue(any(line.endswith('/usr/lib/ardia/chrome') for line in owners), owners)
+            self.assertTrue(any(line.endswith('/usr/lib/ardia/ardia') for line in owners), owners)
             self.assertEqual([line for line in owners if not line.startswith('0:0 ')], [])
 
     def test_package_ships_an_apparmor_profile_that_lets_the_sandbox_create_user_namespaces(self):
@@ -542,7 +582,7 @@ class PackagingTests(unittest.TestCase):
             _, package_root = self.fake_package(pathlib.Path(scratch))
             self.assertEqual((package_root / 'share/apparmor.d/ardia').read_text(), profile.read_text())
         text = profile.read_text()
-        self.assertIn('profile ardia /usr/lib/ardia/chrome flags=(unconfined) {\n', text)
+        self.assertIn('profile ardia /usr/lib/ardia/ardia flags=(unconfined) {\n', text)
         self.assertIn('  userns,\n', text)
         self.assertNotIn('#', text)
         parser = shutil.which('apparmor_parser')
@@ -584,8 +624,8 @@ class PackagingTests(unittest.TestCase):
         runtime.mkdir(parents=True)
         shutil.copyfile(REPO / 'scripts/linux/ardia-launch', runtime / 'ardia-launch')
         (runtime / 'ardia-launch').chmod(0o755)
-        (runtime / 'chrome').write_text(env.get('chrome', '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n'))
-        (runtime / 'chrome').chmod(0o755)
+        (runtime / 'ardia').write_text(env.get('browser', '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n'))
+        (runtime / 'ardia').chmod(0o755)
         proc = root / 'proc'
         for name, value in env.get('proc', {}).items():
             (proc / name).parent.mkdir(parents=True, exist_ok=True)
@@ -594,7 +634,7 @@ class PackagingTests(unittest.TestCase):
         (runtime / 'ardia-launch').write_text(script)
         if env.get('profile'):
             (root / 'apparmor.d').mkdir()
-            (root / 'apparmor.d/ardia').write_text(env['profile'].replace('CHROME', str((runtime / 'chrome').resolve())))
+            (root / 'apparmor.d/ardia').write_text(env['profile'].replace('BROWSER', str((runtime / 'ardia').resolve())))
         variables = {'PATH': os.environ['PATH'], **env.get('vars', {})}
         if 'APPIMAGE' in variables:
             variables.setdefault('APPDIR', str(root.resolve()))
@@ -604,7 +644,7 @@ class PackagingTests(unittest.TestCase):
         restricted = {'sys/kernel/apparmor_restrict_unprivileged_userns': '1'}
         cases = [
             ('user namespaces', {}, (), 0, ['--marker']),
-            ('a profile grants userns', {'proc': restricted, 'profile': 'profile ardia CHROME flags=(unconfined) {\n  userns,\n}\n'}, (), 0, ['--marker']),
+            ('a profile grants userns', {'proc': restricted, 'profile': 'profile ardia BROWSER flags=(unconfined) {\n  userns,\n}\n'}, (), 0, ['--marker']),
             ('AppImage, restricted', {'proc': restricted, 'vars': {'APPIMAGE': '/tmp/Ardia.AppImage'}}, (), 1, None),
             ('AppImage, clone off', {'proc': {'sys/kernel/unprivileged_userns_clone': '0'}, 'vars': {'APPIMAGE': '/tmp/Ardia.AppImage'}}, (), 1, None),
             ('extracted, restricted', {'proc': restricted}, (), 1, None),
@@ -646,7 +686,7 @@ class PackagingTests(unittest.TestCase):
         for label, extra, variables, expected in cases:
             with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
                 root = pathlib.Path(scratch)
-                result = self.launcher_run(root, {'vars': variables, 'chrome': '#!/usr/bin/env bash\nprintf "%s\\n" "${BREAKPAD_DUMP_LOCATION:-}"\n'}, extra)
+                result = self.launcher_run(root, {'vars': variables, 'browser': '#!/usr/bin/env bash\nprintf "%s\\n" "${BREAKPAD_DUMP_LOCATION:-}"\n'}, extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [expected])
 
@@ -661,7 +701,7 @@ class PackagingTests(unittest.TestCase):
             listing = subprocess.run(['dpkg-deb', '-c', str(deb)], capture_output=True, text=True, check=True).stdout
             entries = {line.split()[-1] if '->' not in line else line.split()[-3]: line.split()[:2] for line in listing.splitlines()}
             self.assertEqual(entries['./usr/lib/ardia/chrome-sandbox'], ['-rwsr-xr-x', 'root/root'])
-            self.assertEqual(entries['./usr/lib/ardia/chrome'], ['-rwxr-xr-x', 'root/root'])
+            self.assertEqual(entries['./usr/lib/ardia/ardia'], ['-rwxr-xr-x', 'root/root'])
             self.assertIn('./usr/share/polkit-1/actions/dev.ardia.linux.policy', entries)
             self.assertIn('./usr/share/ardia/apparmor/ardia', entries)
             self.assertIn('./usr/bin/ardia -> ../lib/ardia/ardia-launch', listing)
@@ -691,7 +731,7 @@ class PackagingTests(unittest.TestCase):
             with gzip.open(unpacked / 'usr/share/doc/ardia/changelog.gz', 'rt') as changelog:
                 self.assertIn('ardia (0.2.47~nightly.3) stable', changelog.read())
             sums = dict(reversed(line.split('  ', 1)) for line in (scripts / 'md5sums').read_text().splitlines())
-            self.assertEqual(sums['usr/lib/ardia/chrome'], hashlib.md5((unpacked / 'usr/lib/ardia/chrome').read_bytes()).hexdigest())
+            self.assertEqual(sums['usr/lib/ardia/ardia'], hashlib.md5((unpacked / 'usr/lib/ardia/ardia').read_bytes()).hexdigest())
             self.assertIn('usr/share/doc/ardia/copyright', sums)
             self.assertFalse([name for name in sums if name.startswith('usr/bin/')])
 
@@ -722,7 +762,7 @@ class PackagingTests(unittest.TestCase):
             self.assertIn('Exec=AppRun %U', built['desktop'])
             self.assertNotIn('lib/ardia/chrome-sandbox', built['names'])
             self.assertNotIn('install.sh', built['names'])
-            self.assertIn('lib/ardia/chrome', built['names'])
+            self.assertIn('lib/ardia/ardia', built['names'])
             image = (root / 'Ardia.AppImage').read_bytes()
             self.assertEqual(image[8:11], b'AI\x02')
             self.assertTrue(image.endswith(b'squashfs'))
@@ -743,7 +783,7 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((pkgdir / 'usr/share/polkit-1/actions/dev.ardia.linux.policy').is_file())
             self.assertTrue((pkgdir / 'usr/bin/ardia').is_file())
-            self.assertTrue((pkgdir / 'usr/lib/ardia/chrome').is_file())
+            self.assertTrue((pkgdir / 'usr/lib/ardia/ardia').is_file())
         if shutil.which('makepkg'):
             with tempfile.TemporaryDirectory() as scratch:
                 shutil.copy(REPO / 'scripts/linux/arch/PKGBUILD', scratch)

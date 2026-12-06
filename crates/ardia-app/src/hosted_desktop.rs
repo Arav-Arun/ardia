@@ -94,6 +94,8 @@ pub fn start(
     config: LaunchConfig,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!is_running(), "the app already runs on this thread");
+    #[cfg(target_os = "linux")]
+    crate::control_peer::remember_own_executable();
     let instance = prepare_profile(&config)?;
     #[cfg(target_os = "linux")]
     let native_messaging = crate::native_messaging::sync_at_launch(&config.chromium_data_dir());
@@ -154,18 +156,17 @@ pub fn prepare_profile(config: &LaunchConfig) -> anyhow::Result<crate::instance:
             config.data_dir.display()
         );
     }
-    let crate::adopt::Prepared::Needed(adoption) = crate::adopt::decide(&config.data_dir, adopts)
-    else {
-        return Ok(instance);
-    };
-    crate::boot::take_adoption(adoption, config)
-        .map(|()| instance)
-        .map_err(|refusal| {
+    if let crate::adopt::Prepared::Needed(adoption) = crate::adopt::decide(&config.data_dir, adopts)
+    {
+        crate::boot::take_adoption(adoption, config).map_err(|refusal| {
             crate::adopt::refuse_without_backup(&refusal);
             anyhow::anyhow!(
                 "Ardia didn't start because it couldn't back up its earlier data: {refusal}"
             )
-        })
+        })?;
+    }
+    crate::webui_import::import_for_start(config).map_err(anyhow::Error::msg)?;
+    Ok(instance)
 }
 
 pub fn request_quit() {

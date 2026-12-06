@@ -240,6 +240,7 @@ pub fn prepare_detail(
         view.sub.search_watch =
             Some(
                 cx.subscribe_in(&search, window, |view, input, event: &InputEvent, _, cx| {
+                    view.away = false;
                     if matches!(event, InputEvent::Changed { .. }) {
                         view.sub.query = input.read(cx).text().to_owned();
                         cx.notify();
@@ -255,6 +256,16 @@ pub fn prepare_detail(
     if detail == Some(&Detail::CrashDetails) {
         view.sub.data_status = None;
     }
+}
+
+pub(crate) fn drop_search(
+    view: &mut SettingsWindowView,
+    cx: &mut Context<SettingsWindowView>,
+) -> bool {
+    if let Some(search) = &view.sub.search {
+        search.update(cx, |input, cx| input.clear(cx));
+    }
+    !std::mem::take(&mut view.sub.query).is_empty()
 }
 
 pub fn open_detail(
@@ -708,7 +719,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:passwords:{profile}"),
             &view.scroll,
-            shown.items.clone(),
+            &shown,
             |ix| {
                 let index = shown.rows[ix];
                 let saved = &saved_rows[index].saved;
@@ -757,7 +768,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:neverSaved:{profile}"),
             &view.scroll,
-            never.items.clone(),
+            &never,
             |ix| {
                 let origin = &never.rows[ix];
                 row(format!("never:{origin}"), &p)
@@ -971,7 +982,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:sites:{profile}"),
             &view.scroll,
-            list.items.clone(),
+            list,
             |ix| {
                 let origin = &list.rows[ix];
                 let emit = view.emit.clone();
@@ -1004,7 +1015,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:zooms:{profile}"),
             &view.scroll,
-            zooms.items.clone(),
+            &zooms,
             |ix| {
                 let (host, level) = &zooms.rows[ix];
                 row(format!("zoom:{host}"), &p)
@@ -1402,7 +1413,9 @@ pub fn installed_extensions_list(view: &SettingsWindowView, profile: &ProfileId)
         return div().into_any_element();
     };
     virtual_list(format!("settings:extensions:{profile}"), &view.scroll)
-        .items(listed.items.clone())
+        .items_with(listed.revision, listed.items.len(), |ix| {
+            listed.items[ix].clone()
+        })
         .render(|ix, _| {
             let ExtensionRow {
                 ext,
@@ -2668,10 +2681,9 @@ fn run_parameterised(
     } else if let Some(host) = rest.strip_prefix("zoomReset:") {
         fire(
             view,
-            SettingsCall::SetZoom {
+            SettingsCall::ResetZoom {
                 profile,
                 host: host.to_owned(),
-                level: 1.0,
             },
             cx,
         );

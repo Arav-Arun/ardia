@@ -102,6 +102,12 @@ takes effect with the first release after 0.2.13):
   User-Agent is the app's Sparkle (`Ardia/<version> Sparkle/…`) count. Nothing else is passed on: no IP
   (so no country), no headers, no cookie, a fixed `distinct_id` (`update-check`). The redirect never waits on
   the count; if the collector is down or slow, the update still works.
+- **rpm repository checks:** dnf and zypper on an `.rpm` install fetch
+  `https://ardia.dev/rpm/stable/repodata/repomd.xml` when they refresh, which nginx redirects to the latest stable
+  release's `ardia-rpm-repodata-repomd.xml` while it mirrors `rpm_repo_check { client }`: `client` is `dnf`,
+  `zypper`, `packagekit` or `other`, read from the User-Agent, with the same fixed `distinct_id` (`rpm-repo-check`),
+  day timestamp and nothing else passed on. dnf refreshes about every 48 hours and zypper on each `refresh` or
+  `update`, so it counts rpm installs that look for updates, not users.
 - **First launch:** the app adds `first=1` to its first check ever (`packages/shell/ios/AppUpdater.swift`,
   Sparkle's `feedParameters`). Sparkle checks at the first launch (automatic checks are on in Info.plist),
   so `first` per version ≈ copies of that version that were installed and opened. A first check made while
@@ -311,7 +317,10 @@ owner's Mac ──▶ ardia.dev/_ch/ (read-only ClickHouse user)   ardia.dev/_re
     profile, comes back.
     The GPUI app (#5121, `crates/ardia-app/src/webui_pages.rs`) keeps the same pages, samples and rules and sends
     `ctx_webui_pages` with native crashes; it saves them as `webuiPages` in telemetry.json. It doesn't send the
-    other `ctx_*` fields yet.
+    other `ctx_*` fields yet. Settings is its own window there, not a tab page, so while the Settings window is the
+    active window its pane counts as the page `settings/<pane>` (`general`, `profiles`, `tabs`, `appearance`,
+    `automations`, `plugins`, `shortcuts`, `advanced`; #5381), and the front tab's page counts again once another
+    window is active or Settings closes. Watch `settings/*` entries in `ctx_webui_pages` on native crashes.
   - Chromium Framework frames are named from the engine's own symbols, which the engine release publishes with
     their UUIDs (#1054: `publish-engine.sh` uploads the build's dSYMs, `scripts/symbolicate-crash.sh` resolves a
     crash event's frames by the `crash_images` UUID). Nothing is sent from the app for this.

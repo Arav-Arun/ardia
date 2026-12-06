@@ -51,6 +51,8 @@ interface SyncDevice {
 
     fun send(url: String, title: String, to: SyncedDevice, profileSyncId: String?, key: String, fromPrivateTab: Boolean): Boolean
 
+    fun sendState(key: String): String? = null
+
     fun addBookmark(url: String, title: String, profileSyncId: String?, fromPrivateTab: Boolean): Boolean
 
     fun takeReceived(): List<ReceivedTab>
@@ -58,6 +60,15 @@ interface SyncDevice {
     fun close()
 
     fun refreshLogins(countEvents: Boolean = true) = Unit
+
+    fun prepareLogin(origin: String, username: String, password: CharArray, tab: TabProfile): PreparedLogin? {
+        password.fill('\u0000')
+        return null
+    }
+
+    fun saveLogin(origin: String, username: String, prepared: PreparedLogin): Boolean? = null
+
+    fun isCurrent(prepared: PreparedLogin): Boolean = false
 
     fun loginSession(): LoginConnection? = null
 
@@ -67,17 +78,18 @@ interface SyncDevice {
 class SyncService(
     private val directory: File,
     private val keyStore: SyncKeyStore,
-    private val assets: AssetManager,
+    assets: AssetManager,
     private val folders: SyncFolderAccess = LocalFolderAccess(),
     private val now: () -> Long = System::currentTimeMillis,
     private val logins: LoginSink = LoginSink.none,
     private val countDriveOversized: (Int) -> Unit = {},
+    private val engines: SyncEngines = ScriptSyncEngines(assets),
 ) : SyncDevice {
     private val files = SyncFiles(directory)
     private var meta = files.loadMeta()
 
     @Volatile
-    private var engine: SyncEngine? = null
+    private var engine: RunningSync? = null
     private var visitsFetchedGeneration = -1
     private val visitGeneration = AtomicInteger(0)
     private var dueVisits: Set<String> = emptySet()
@@ -87,6 +99,7 @@ class SyncService(
     private var foreground = false
     private val received = ArrayList<ReceivedTab>()
     private var viewIsCurrent = false
+    @Volatile
     private var loginConnection: LoginConnection? = null
 
     @Volatile
@@ -99,6 +112,7 @@ class SyncService(
 
     override var phase: SyncPhase = SyncPhase.Off
         private set
+    @Volatile
     override var snapshot: SyncSnapshot = SyncSnapshot.empty
         private set
     override var pendingDownloads = 0
@@ -205,7 +219,7 @@ class SyncService(
         engine?.let { mirrorLogins(it, countEvents) }
     }
 
-    private fun mirrorLogins(current: SyncEngine, countEvents: Boolean = true) {
+    private fun mirrorLogins(current: RunningSync, countEvents: Boolean = true) {
         if (engine !== current || !isEnabled) return
         val connection = loginConnection?.takeIf { it.id == meta.deviceId } ?: return
         runCatching { logins.mirror(connection, snapshot.logins, snapshot.loginsTruncated, snapshot.profiles, viewIsCurrent, current::wrapPasswordKey, countEvents) }
@@ -448,6 +462,12 @@ class SyncService(
         }
     }
 
+    @Synchronized
+    override fun sendState(key: String): String? {
+        val current = engine ?: return null
+        return runCatching { current.sendState(key) }.getOrNull()
+    }
+
     fun addBookmark(url: String, title: String, profileSyncId: String? = null): Boolean = addBookmark(url, title, profileSyncId, fromPrivateTab = false)
 
     @Synchronized
@@ -457,6 +477,38 @@ class SyncService(
         val profile = profileSyncId ?: selectedProfile?.syncId ?: return false
         return try {
             current.addBookmark(url, title, profile)
+            true
+        } catch (error: Exception) {
+            false
+        }
+    }
+
+    override fun prepareLogin(origin: String, username: String, password: CharArray, tab: TabProfile): PreparedLogin? {
+        try {
+            val current = engine ?: return null
+            if (!isEnabled || stopRequested) return null
+            val connection = loginConnection
+            val view = snapshot
+            val profileId = tab.syncId ?: view.profile(selectedProfileId)?.syncId ?: return null
+            val profile = view.profiles.firstOrNull { it.syncId == profileId } ?: return null
+            val sealed = current.sealPassword(password, origin, username) ?: return null
+            return PreparedLogin(sealed, profile.syncId, profile.loginsOwner ?: profile.syncId, current, connection)
+        } finally {
+            password.fill('\u0000')
+        }
+    }
+
+    override fun isCurrent(prepared: PreparedLogin): Boolean {
+        val current = engine
+        return current != null && current === prepared.engine && loginConnection == prepared.connection && isEnabled && !stopRequested
+    }
+
+    @Synchronized
+    override fun saveLogin(origin: String, username: String, prepared: PreparedLogin): Boolean? {
+        val current = engine ?: return null
+        if (!isCurrent(prepared)) return null
+        return try {
+            current.saveLogin(origin, username, prepared.sealed, prepared.profile, prepared.owner)
             true
         } catch (error: Exception) {
             false
@@ -536,14 +588,14 @@ class SyncService(
         null -> null
     }
 
-    private fun makeEngine(deviceId: String, entropy: ByteArray, storage: SyncStorage): SyncEngine? = try {
-        SyncEngine(directory, deviceId, entropy, storage, assets, meta.chainSeen, now, folderIdentity(meta.folder)).also { engine = it }
+    private fun makeEngine(deviceId: String, entropy: ByteArray, storage: SyncStorage): RunningSync? = try {
+        engines.open(directory, deviceId, entropy, storage, meta.chainSeen, now, folderIdentity(meta.folder)).also { engine = it }
     } catch (error: Exception) {
         phase = SyncPhase.Stalled(STALLED_MESSAGE)
         null
     }
 
-    private fun apply(outcome: CycleOutcome, current: SyncEngine, startedWith: LoginConnection?) {
+    private fun apply(outcome: CycleOutcome, current: RunningSync, startedWith: LoginConnection?) {
         if (engine !== current) return
         if (outcome.chainSeen && !meta.chainSeen) updateMeta { it.copy(chainSeen = true) }
         when (outcome.status) {
@@ -594,7 +646,7 @@ class SyncService(
         }
     }
 
-    private fun startOver(broken: SyncEngine, begun: Long): Boolean {
+    private fun startOver(broken: RunningSync, begun: Long): Boolean {
         if (stopRequested) return false
         val oldId = meta.deviceId
         val entropy = oldId?.let(keyStore::load)
@@ -629,7 +681,7 @@ class SyncService(
         return made
     }
 
-    private fun resetFromElsewhere(current: SyncEngine) {
+    private fun resetFromElsewhere(current: RunningSync) {
         endLoginConnection()
         updateMeta { it.copy(outOfSync = true) }
         current.setAside("reset")
@@ -646,7 +698,7 @@ class SyncService(
         val temporary = SyncKeys.newFileId()
         val ghost = try {
             SyncEngine.prepareFresh(directory, temporary, listOf(oldId))
-            SyncEngine(directory, temporary, entropy, grant.storage, assets, now = now, folderIdentity = folderIdentity(grant.location))
+            engines.open(directory, temporary, entropy, grant.storage, false, now, folderIdentity(grant.location))
         } catch (error: Exception) {
             return
         }
@@ -664,7 +716,7 @@ class SyncService(
         val entropy = keyStore.load(deviceId)
         val grant = meta.folder?.let(folders::resolve)
         if (entropy != null && grant != null) {
-            val retiring = runCatching { SyncEngine(directory, deviceId, entropy, grant.storage, assets, now = now, folderIdentity = folderIdentity(grant.location)) }.getOrNull()
+            val retiring = runCatching { engines.open(directory, deviceId, entropy, grant.storage, false, now, folderIdentity(grant.location)) }.getOrNull()
             if (retiring != null) {
                 try {
                     landed = retiring.stop(LocalBrowsing(meta.deviceName, null, null))
