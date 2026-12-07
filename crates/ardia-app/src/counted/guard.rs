@@ -62,6 +62,7 @@ const REVIEWED: &[(&str, &str)] = &[
         "per-event",
     ),
     ("global_hotkey.rs watch_activation block", "per-event"),
+    ("held_keys.rs install block", "no-telemetry"),
     ("hidden_frames.rs nudge_on_demand executor", "per-event"),
     ("import.rs save_imported_folders thread", "no-telemetry"),
     ("import_readers/dia_tabs.rs drain thread", "no-telemetry"),
@@ -100,6 +101,10 @@ const REVIEWED: &[(&str, &str)] = &[
     ("notifications_freedesktop.rs listen thread", "per-event"),
     ("ntp_extras.rs change thread", "no-telemetry"),
     ("ntp_extras.rs set_sharing thread", "no-telemetry"),
+    (
+        "page_keys.rs give_back_if_untouched executor",
+        "no-telemetry",
+    ),
     ("page_swipe.rs hit_chain block", "per-event"),
     ("page_window_drag.rs install block", "per-event"),
     ("peek_links.rs watch_mouse block", "per-event"),
@@ -357,6 +362,7 @@ const REVIEWED_SAMPLES: &[(&str, &str)] = &[
     ("scripting/mac.rs install after-hop", "per-event"),
     ("little_handoff.rs watch_app_links after-hop", "per-event"),
     ("auto_clean_up.rs sweep current", "current-period"),
+    ("gpu_access.rs watch_later current", "current-period"),
     ("live/mod.rs worker current", "current-period"),
     (
         "telemetry.rs share_native_consent current",

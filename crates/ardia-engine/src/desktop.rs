@@ -33,7 +33,7 @@ pub use crate::engine_api::{
 use crate::engine_api::{
     ARDIA_ENGINE_ERROR_BAD_ARGUMENT, ARDIA_ENGINE_ERROR_STOPPING, ARDIA_ENGINE_ERROR_UNSUPPORTED,
     ARDIA_ENGINE_ERROR_WRONG_THREAD, ARDIA_ENGINE_OK, ARDIA_ENGINE_SURFACE_WIN32,
-    ARDIA_ENGINE_SURFACE_X11, ArdiaEngineWindowSurface,
+    ARDIA_ENGINE_SURFACE_X11, ArdiaEngineWindowSurface, resolve_wayland_shell,
 };
 
 #[path = "desktop_ops.rs"]
@@ -542,11 +542,18 @@ impl DesktopTransport for ApiTransport {
         let (Some(attach), Some(_)) = (self.api.attach_window, self.api.detach_window) else {
             return Ok(());
         };
-        let kind = match self.backend {
-            EngineBackend::Linux => ARDIA_ENGINE_SURFACE_X11,
-            _ => ARDIA_ENGINE_SURFACE_WIN32,
+        let surface = match (self.backend, self.api.wayland_display()) {
+            (EngineBackend::Linux, Some(display)) => {
+                let shell = resolve_wayland_shell(window_handle).ok_or_else(|| {
+                    EngineError::bad_argument("the Wayland window has no xdg_surface to host pages")
+                })?;
+                ArdiaEngineWindowSurface::wayland(display, shell)
+            }
+            (EngineBackend::Linux, None) => {
+                ArdiaEngineWindowSurface::new(ARDIA_ENGINE_SURFACE_X11, window_handle)
+            }
+            _ => ArdiaEngineWindowSurface::new(ARDIA_ENGINE_SURFACE_WIN32, window_handle),
         };
-        let surface = ArdiaEngineWindowSurface::new(kind, window_handle);
         let status = catch_unwind(AssertUnwindSafe(|| unsafe { attach(&surface) }))
             .map_err(|_| EngineError::failed("the engine failed while attaching the window"))?;
         surface_status(status)
@@ -1220,7 +1227,7 @@ impl DesktopShared {
             Some(Value::String(profile)) => profile.clone(),
             Some(_) => return self.reject("a tab offer whose profile isn't a name"),
         };
-        let opener = {
+        let (opener, window, profile_id) = {
             let mut state = self.state.lock();
             let Some(profile_id) = state.profile_id(&profile) else {
                 drop(state);
@@ -1234,36 +1241,38 @@ impl DesktopShared {
                 drop(state);
                 return self.reject("a tab offer whose opener is in another profile");
             }
-            if flag("foreground") {
-                let target_window = opener
-                    .and_then(|tab| state.tabs.get(&tab))
-                    .and_then(|tab| tab.window)
-                    .or_else(|| {
-                        let parent = text("parent").parse::<u64>().ok().filter(|id| *id != 0)?;
-                        state
-                            .windows
-                            .iter()
-                            .find(|(_, entry)| entry.native == parent)
-                            .map(|(window, _)| *window)
-                    });
-                if let Some(window) = target_window {
-                    for tab in state
-                        .tabs
-                        .values_mut()
-                        .filter(|tab| tab.window == Some(window))
-                    {
-                        tab.invalidate_slot_shown();
-                    }
+            let target_window = opener
+                .and_then(|tab| state.tabs.get(&tab))
+                .and_then(|tab| tab.window)
+                .or_else(|| {
+                    let parent = text("parent").parse::<u64>().ok().filter(|id| *id != 0)?;
+                    state
+                        .windows
+                        .iter()
+                        .find(|(_, entry)| entry.native == parent)
+                        .map(|(window, _)| *window)
+                });
+            if flag("foreground")
+                && let Some(window) = target_window
+            {
+                for tab in state
+                    .tabs
+                    .values_mut()
+                    .filter(|tab| tab.window == Some(window))
+                {
+                    tab.invalidate_slot_shown();
                 }
             }
-            opener
+            (opener, target_window, profile_id)
         };
         let offer = TabOffer {
             id,
             url: text("url"),
             foreground: flag("foreground"),
             profile,
+            profile_id: Some(profile_id),
             opener,
+            window,
             wants_window: flag("window"),
             popup: rect_of(payload.get("popup")),
             from_click: flag("fromClick"),
@@ -1866,34 +1875,6 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         Ok(())
     }
 
-    pub fn adopt_offer(&self, window: EngineWindowId, offer: &str) -> EngineResult<EngineTabId> {
-        self.on_owner()?;
-        self.require_host("adopt engine tabs")?;
-        let native = self.shared.state.lock().window(window)?.native;
-        let offered = self.take_offer(offer)?;
-        let (tab, key) = {
-            let mut state = self.shared.state.lock();
-            let profile = state.profile_id(&offered.profile).ok_or_else(|| {
-                EngineError::bad_argument("that tab offer's profile isn't loaded")
-            })?;
-            let (tab, key) = state.open(window, profile, offered.foreground);
-            let entry = state.tabs.get_mut(&tab).expect("just opened");
-            entry.opener = offered.opener;
-            entry.disposition = "adopted".into();
-            entry.info.url = offered.url;
-            (tab, key)
-        };
-        self.create(tab, json!({ "key": key, "adopt": offer }), native);
-        Ok(tab)
-    }
-
-    pub fn refuse_offer(&self, offer: &str) -> EngineResult<()> {
-        self.on_owner()?;
-        self.require_host("refuse engine tabs")?;
-        self.take_offer(offer)?;
-        self.fire("tab.discard", json!({ "adopt": offer }), 0)
-    }
-
     fn take_offer(&self, offer: &str) -> EngineResult<TabOffer> {
         match self
             .shared
@@ -2278,7 +2259,48 @@ fn tab_method(command: &TabCommand) -> Option<(&'static str, Value)> {
     })
 }
 
+pub fn adopted_disposition(offer: &TabOffer) -> &'static str {
+    match (offer.foreground, offer.opener.is_some()) {
+        (false, _) => "background_tab",
+        (true, true) => "foreground_tab",
+        (true, false) => "adopted",
+    }
+}
+
 impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
+    fn adopt_offer(&self, window: EngineWindowId, offer: &str) -> EngineResult<EngineTabId> {
+        self.on_owner()?;
+        self.require_host("adopt engine tabs")?;
+        let native = self.shared.state.lock().window(window)?.native;
+        let offered = self.take_offer(offer)?;
+        let opened = {
+            let mut state = self.shared.state.lock();
+            state.profile_id(&offered.profile).map(|profile| {
+                let (tab, key) = state.open(window, profile, offered.foreground);
+                let entry = state.tabs.get_mut(&tab).expect("just opened");
+                entry.opener = offered.opener;
+                entry.disposition = adopted_disposition(&offered).into();
+                entry.info.url = offered.url.clone();
+                (tab, key)
+            })
+        };
+        let Some((tab, key)) = opened else {
+            self.fire("tab.discard", json!({ "adopt": offer }), 0)?;
+            return Err(EngineError::bad_argument(
+                "that tab offer's profile isn't loaded",
+            ));
+        };
+        self.create(tab, json!({ "key": key, "adopt": offer }), native);
+        Ok(tab)
+    }
+
+    fn refuse_offer(&self, offer: &str) -> EngineResult<()> {
+        self.on_owner()?;
+        self.require_host("refuse engine tabs")?;
+        self.take_offer(offer)?;
+        self.fire("tab.discard", json!({ "adopt": offer }), 0)
+    }
+
     fn backend(&self) -> EngineBackend {
         self.transport.backend()
     }
@@ -2335,6 +2357,15 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
 
     fn set_page_script(&self, script: Option<&str>) -> EngineResult<()> {
         self.set_page_script_op(script)
+    }
+
+    fn set_link_keys(&self, peek: &str, split: &str) -> EngineResult<()> {
+        if self.backend() != EngineBackend::Windows {
+            return Err(EngineError::Unsupported("set the link peek keys"));
+        }
+        self.require_host("set the link peek keys")?;
+        self.sync("peek.config", json!({ "peek": peek, "split": split }), 0)
+            .map(|_| ())
     }
 
     fn global(&self, command: GlobalCommand) -> EngineResult<()> {
@@ -2435,7 +2466,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>> {
+    ) -> Reply<Option<String>> {
         self.load_component_extension_op(profile, path)
     }
 
@@ -3427,6 +3458,54 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_host_takes_the_link_peek_keys_and_other_hosts_refuse_them() {
+        let (engine, host, _, _) = desktop();
+        engine.set_link_keys("alt", "altShift").unwrap();
+        let (verb, args, native) = host.calls.lock().last().cloned().unwrap();
+        assert_eq!(verb, "peek.config");
+        assert_eq!(args, json!({ "peek": "alt", "split": "altShift" }));
+        assert_eq!(native, 0);
+        *host.linux.lock() = true;
+        let before = host.calls.lock().len();
+        assert!(matches!(
+            engine.set_link_keys("shift", "altShift"),
+            Err(EngineError::Unsupported(_))
+        ));
+        assert_eq!(
+            host.calls.lock().len(),
+            before,
+            "Linux takes no peek.config"
+        );
+    }
+
+    #[test]
+    fn a_link_the_host_opens_reaches_the_app_as_a_tab_open_window_event() {
+        let (engine, host, window, profile) = desktop();
+        let events = engine.subscribe();
+        let tab = open(&engine, window, profile, true);
+        let key = key_of(&engine, tab);
+        let data = json!({
+            "url": "https://b.test/next",
+            "disposition": "peek",
+            "userGesture": true,
+            "site": false,
+            "point": { "x": 4.0, "y": 5.0 }
+        });
+        send(
+            &host,
+            "tab",
+            json!({ "key": key, "name": "openWindow", "data": data }),
+        );
+        let drained = events.drain();
+        assert!(drained.contains(&EngineEvent::Service(ServiceEvent {
+            topic: "tab.openWindow".into(),
+            profile: None,
+            off_the_record: false,
+            payload: json!({ "tab": tab.get(), "data": data }),
+        })));
+    }
+
+    #[test]
     fn tabs_open_with_keys_and_follow_host_events() {
         let (engine, host, window, profile) = desktop();
         let events = engine.subscribe();
@@ -4364,7 +4443,7 @@ mod tests {
                 window,
                 tab: adopted,
                 opener: Some(source),
-                disposition: "adopted".into()
+                disposition: "background_tab".into()
             }],
             "adopting a background offer doesn't activate it"
         );
@@ -4399,6 +4478,20 @@ mod tests {
         let (verb, args, _) = calls[calls.len() - 1].clone();
         assert_eq!(verb, "tab.discard", "and lets go of the offer");
         assert_eq!(args, json!({ "adopt": "offered:14" }));
+    }
+
+    #[test]
+    fn an_adopted_offer_keeps_the_disposition_of_the_link_that_opened_it() {
+        let offer = |foreground: bool, opener: Option<EngineTabId>| TabOffer {
+            foreground,
+            opener,
+            ..TabOffer::default()
+        };
+        let page = EngineTabId::from_raw(7);
+        assert_eq!(adopted_disposition(&offer(true, page)), "foreground_tab");
+        assert_eq!(adopted_disposition(&offer(false, page)), "background_tab");
+        assert_eq!(adopted_disposition(&offer(false, None)), "background_tab");
+        assert_eq!(adopted_disposition(&offer(true, None)), "adopted");
     }
 
     #[test]

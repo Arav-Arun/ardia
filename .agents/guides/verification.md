@@ -1,6 +1,19 @@
 # Verification, Hidden Instances, and Visual Proof
 
-Every fix starts from a failing test or real reproduction on the real code path (never a direct handler call or mock), and you verify it fails again with the fix reverted before pushing. Every user-visible fix ends with before/after visual proof (video or lossless pixels) across every layout and mode it touches.
+This guide is an optional local verification reference, not a prerequisite for pushing or opening a PR. CI builds and tests every PR; when the toolchain and compute are available and the person driving the session wants local verification, use it to start a fix from a failing test or real reproduction on the real code path (never a direct handler call or mock), confirm it fails again with the fix reverted, and finish a user-visible fix with before/after visual proof (video or lossless pixels) across every layout and mode it touches.
+
+## Picking a Proof Method
+
+| What changed | Proof |
+| --- | --- |
+| Click, drag, focus, shortcut, menu, gesture | Real input: `cua-driver` on an unlocked Mac under `scripts/agent/locked pointer --wait 300 -- <script>`, or socket `input` on a hidden instance with `ARDIA_TEST_INPUT=1`. |
+| Layout, hover, popover, sidebar, visual polish | Before/after captures across layouts (`scripts/agent/config-matrix`). |
+| Animation, flicker, swipe, transition | Max-FPS recording analyzed with `scripts/agent/scan-recording.sh` plus zoomed crops of the spike frames ([Frame Analysis](#frame-analysis)). |
+| Liquid Glass | WindowServer / ScreenCaptureKit capture of key windows over an identical backdrop ([Filming](#filming-liquid-glass-and-locked-screen-captures)). |
+| Soft glow, shadow, dark gradient | Lossless float readback (Metal texture / `CARenderer` into `rgba16Float`, or `cargo test -p ardia-app --lib power_up::glow_pixels`); never judge banding from 8-bit `screencapture` or compressed video. |
+| Locked screen | `ARDIA_SHOTS=<dir> cargo test -p ardia-ui --test shots` + control socket state, listing what still needs a visual check. |
+
+Record the old build failing and the new build passing in the same state and crop, inspect the decoded frames yourself for clipped text, overlap, flicker, or staging bugs, and stitch them into one MP4 (Homebrew `ffmpeg` lacks `drawtext`, so render labels as PNGs and `overlay` them). Seed `session.json` before launch rather than sending shortcuts to change modes.
 
 ## Never Steal Focus: Hidden Instances
 
@@ -21,6 +34,7 @@ Or directly: `<app>/Contents/MacOS/ardia --background --data-dir ~/scratch/data`
 - **macOS hides a BackgroundOnly app**: on macOS 27, the system sends a `BackgroundOnly` (`Prohibited`) app a hide as soon as it orders its first window, which leaves every window `isVisible = NO`, `kCGWindowIsOnscreen = false` (and Chromium's widget stuck at `alpha = 0` waiting for a frame). The background guard in `crates/ardia-engine/src/macos/bridge.mm` answers that hide with `unhideWithoutActivation` unless the app itself asked to hide. If a hidden instance's window never reaches `CGWindowListCopyWindowInfo(.optionOnScreenOnly)`, check `NSApp.isHidden` before blaming the window code.
 - **Short private `ARDIA_DATA_DIR` under `~`**: `<data dir>/ArdiaControl.sock` fails silently above 100 bytes (`MAX_SOCKET_PATH`), leaving ~82 bytes for `ARDIA_DATA_DIR`. World-writable parent dirs (straight in `/tmp`) are refused too.
 - **Never copy a live profile without scrubbing it**: a copy of `~/Library/Application Support/com.ardia.browser` contains `Chromium/SingletonLock`, `SingletonSocket`, and `SingletonCookie` symlinks pointing at the live browser — launching on it talks to the live app. On Linux it may also hold `Chromium/ardia-profile-owner`, which names a running pre-rename Ardia and makes every launch on the copy refuse while that Ardia lives. Delete `Chromium/Singleton*` and `Chromium/ardia-profile-owner` and disable sync in the copy first.
+- **Old and WebUI Linux builds ignore `ARDIA_DATA_DIR`**: a Linux package that ships `lib/ardia/ardia-ui` instead of `lib/ardia/libardia_app.so` (0.2.50-nightly.1, 0.2.50 and older) reads only `--user-data-dir` and otherwise opens the real `~/.config/ardia` profile and restores its signed-in tabs. Run any downloaded or old Linux build under `env -i` with a scratch `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`, and pass `--user-data-dir=<scratch>` as well as `ARDIA_DATA_DIR`. `scripts/linux/smoke-gpui.mjs` and `drm-check.mjs` refuse such packages before launching, and `scripts/linux/smoke.mjs` launches them through `scripts/linux/lib/ardia.mjs`, which already passes both.
 - **Never touch user state**: never touch the live profile, keychain, sync folder, general pasteboard (use a named pasteboard), `~/Downloads`, `~/Documents`, or `~/Desktop`. Never click a macOS permission dialog. Never register global extension shortcuts in test instances.
 - **LaunchServices copies**: if a test exercises URL/file handlers or Finder Open With (`--env` isn't passed), give the test copy a unique bundle ID, distinct `CFBundleName`, and `LSEnvironment` with its scratch `ARDIA_DATA_DIR`, re-sign, and run `lsregister -f`.
 - **Camera/mic tests**: use Chrome's fake devices on a copy signed ad hoc without device entitlements so macOS never raises a real consent dialog.
@@ -70,11 +84,27 @@ Monitor application activation throughout. If Settings unexpectedly becomes fron
   - Run only one SCK recorder at a time, wrapped in `caffeinate -d -u -t 900` with a hard alarm/deadline (display sleep hangs `stopCapture`).
   - Always use `desktopIndependentWindow:` — never an app or display filter (leaks other windows).
 - **Locked screen**: wrap `screencapture` in `timeout 20` (hangs when locked). When locked, render views headless with `ARDIA_SHOTS=<dir> cargo test -p ardia-ui --test shots`, verify state via control socket, and explicitly list what still needs a visual check.
+- **Page scroll on heavy sites**: `node scripts/benchmarks/desktop/scroll-frames.mjs --out <dir> --arm base=<app> --arm fix=<app> --url amazon=https://www.amazon.de/dp/B0DTHS5J3G --cases amazon --rounds 2` scrolls a live page through the real trackpad path and reports the renderer's main-frame rate, stale draws, main-thread busy time and the share spent in Ardia's page script. Add `--cpu-throttle 4` to see what an older Mac sees: a fast Mac hides per-frame page-script work that drops frames on slower ones. Anything the page script does on `scroll`, `wheel` or in a frame callback runs on every frame of every page, so keep it behind the setting that needs it (`scrollDirection` only runs while Hide toolbar while scrolling is on) and never read layout or computed style per frame.
 - **Scroll no-op checks**: distinguish a settled fitting or pinned list from one with a queued notification or next-frame callback. Grow the content, queue each kind of layout work, deliver exactly one wheel event before presentation, and check its final position without another input. Repeat without growth to verify clamping, and preserve offsets restored beyond the previous layout's range.
   The settled-input optimization falls back to ordinary wheel handling while a draw or callback is queued so the first wheel can use the new scroll range. In the GPUI pinned-list fixture, an outward wheel alongside a no-op callback adds one draw and a 250 ms interactive hold. With an already dirty refresh it adds the hold while the frame count stays at one. Record these cases separately from settled wheels.
 - **Motion totals**: report moving intervals separately from input that reaches a boundary. Trace cadence between active draws is not whole-scenario FPS. Keep startup outliers with their tab count and cache state, and distinguish fresh profiles from cold app or OS caches.
-- **Frame analysis**: use `.agents/skills/screen-recording-analysis/` (`scan.sh` at max native FPS + zoomed crops) whenever inspecting screen recordings or verifying animations/flickers. Homebrew `ffmpeg` lacks `drawtext`; render captions as PNGs and overlay them.
+- **Frame analysis**: use `scripts/agent/scan-recording.sh` at max native FPS plus zoomed crops ([Frame Analysis](#frame-analysis)) whenever inspecting screen recordings or verifying animations/flickers. Homebrew `ffmpeg` lacks `drawtext`; render captions as PNGs and overlay them.
 - **Before/after proof**: record old-failing and new-passing in identical state, stitch side-by-side or sequentially with `ffmpeg`, and watch your own frames for clipped/overlapping UI or staging bugs.
+
+## Frame Analysis
+
+Never judge motion from a low-FPS or downscaled full-screen recording.
+
+1. **Scan**: `scripts/agent/scan-recording.sh <recording.mov> <out dir>` writes `probe.txt` (native size, `r_frame_rate`, `avg_frame_rate`, duration), `d.txt` (per-frame `lavfi.signalstats.YAVG` difference at native FPS, every frame kept with `-fps_mode passthrough`), `spikes.txt` (the most-changed frames: frame number, `pts_time`, score), and `sheet.png` (a contact sheet for finding the crop box of the UI under test).
+2. **Crop the hot window at native resolution and FPS** around the spikes:
+   ```sh
+   ffmpeg -v error -i rec.mov -fps_mode passthrough \
+     -vf "select='between(n,START,END)',crop=iw*0.50:ih*0.35:iw*0.02:ih*0.05" h/%04d.png
+   ```
+3. **Montage** 6–9 frames (before, the transition frames, after) with `xstack`, e.g. `-filter_complex "xstack=inputs=6:layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0,scale=1800:-1"`.
+4. **Pixel-level bugs** (corner radii, 1 px seams, glass lag): zoom 2–4× with `scale=iw*2:-1:flags=neighbor` and measure positions across consecutive frames, so the after capture shows 0 px lag.
+
+Run the same pass on the before and the after capture, read both the sheet and the montage before calling a visual bug fixed, and delete large frame folders when done.
 
 ## Scale, Configuration Matrix, and Design Variants
 
@@ -91,7 +121,7 @@ Monitor application activation throughout. If Settings unexpectedly becomes fron
 
 The GPUI app (`crates/ardia-app/src/cli.rs`) and engine (`ac_launch_switches.cc`, `scripts/lib/instance.mjs`) share this launch contract (`ARDIA_TEST` and `ARDIA_TRACE` apply only to non-distribution builds on a scratch `ARDIA_DATA_DIR` with `--use-mock-keychain`):
 
-- `ARDIA_DATA_DIR=<dir>`: isolated profile, documents, defaults, mock keychain, Sparkle state (Debug builds require it).
+- `ARDIA_DATA_DIR=<dir>`: isolated profile, documents, defaults, mock keychain, Sparkle state (Debug builds require it). Legacy and WebUI Linux builds (0.2.50 and earlier) ignore it and take the profile from `--user-data-dir` and XDG, so run them under `env -i` with a scratch `HOME` and XDG dirs plus `--user-data-dir` (see [Never Steal Focus](#never-steal-focus-hidden-instances)).
 - `ARDIA_BACKGROUND=1`: hidden test instance (background-only, layer `-1000000`, logged menus/panels).
 - `ARDIA_REMOTE_DEBUGGING_PORT=<port>`: DevTools/CDP port (scratch data dir only).
 - `ARDIA_MOCK_ENGINE=1` / `ARDIA_TEST_INPUT=1` / `ARDIA_FRAME_TAP=<dir>` / `ARDIACORE_FRAMEWORK=<path>`.

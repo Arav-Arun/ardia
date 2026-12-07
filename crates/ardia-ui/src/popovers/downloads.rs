@@ -295,6 +295,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
             crate::primitives::file_drag::drags_file(
                 this,
                 &download.path,
+                download.file,
                 c.host
                     .file_icon(&download.path, crate::primitives::file_drag::FILE_DRAG_ICON),
             )
@@ -370,6 +371,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .line_height(px(crate::primitives::tokens::line_height::caption()))
+                        .font_features(crate::primitives::fade_label::tabular_digits())
                         .text_color(if blocked {
                             p.destructive
                         } else {

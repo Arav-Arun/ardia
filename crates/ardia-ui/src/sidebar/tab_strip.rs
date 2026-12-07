@@ -523,27 +523,55 @@ fn press_handlers_in(
         if defer_pick && crate::sidebar::tab_row::plain_press(event) {
             return;
         }
-        if press_switches && !event.modifiers.platform && !event.modifiers.shift {
+        if press_switches
+            && !crate::keybindings::primary_held(&event.modifiers)
+            && !event.modifiers.shift
+        {
             note_switch_press(&press_window, &press_tab, event.position);
             crate::sidebar::strip_counts::note_pick(&pick_window, std::time::Instant::now());
         }
-        if event.modifiers.alt && event.modifiers.shift && !event.modifiers.platform {
+        if event.modifiers.alt
+            && event.modifiers.shift
+            && !crate::keybindings::primary_held(&event.modifiers)
+        {
             pick.send(Msg::PickTabIntoGroup(id.clone()), window, cx);
             return;
         }
         pick.send(
             Msg::PickTab {
                 tab: id.clone(),
-                toggle: event.modifiers.platform,
+                toggle: crate::keybindings::primary_held(&event.modifiers),
                 range: event.modifiers.shift,
             },
             window,
             cx,
         );
     })
-    .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-        cx.stop_propagation();
-        close.send(Msg::PressTabClose(middle.clone()), window, cx);
+    .on_mouse_down(MouseButton::Middle, {
+        let close = close.clone();
+        let middle = middle.clone();
+        move |_, window, cx| {
+            cx.stop_propagation();
+            close.send(Msg::MiddlePressTab(middle.clone()), window, cx);
+        }
+    })
+    .on_mouse_up(MouseButton::Middle, {
+        let close = close.clone();
+        let middle = middle.clone();
+        move |_, window, cx| {
+            cx.stop_propagation();
+            close.send(
+                Msg::MiddleReleaseTab {
+                    tab: middle.clone(),
+                    direct_close: false,
+                },
+                window,
+                cx,
+            );
+        }
+    })
+    .on_mouse_up_out(MouseButton::Middle, move |_, window, cx| {
+        close.send(Msg::MiddleCancelTab(middle.clone()), window, cx);
     })
     .when(defer_pick, |this| this.on_click(deferred_pick))
     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -3931,6 +3959,10 @@ fn reveal_peek(window: &WindowId) -> (bool, bool) {
     })
 }
 
+pub fn peek_top(slide: f32) -> f32 {
+    PEEK_TOP + (1.0 - slide) * -(PEEK_HEIGHT + 8.0)
+}
+
 pub fn peek_controls_first() -> [f32; 2] {
     use crate::window::caption_buttons::{BUTTON, LEAD};
     [PEEK_CONTROLS_LEFT + LEAD + BUTTON / 2.0, PEEK_HEIGHT / 2.0]
@@ -4047,7 +4079,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32, controls: Vec<AnyElement>) -> A
                     .absolute()
                     .left(px(PEEK_LEFT))
                     .w(px(window_width - PEEK_LEFT * 2.0))
-                    .top(px(PEEK_TOP + (1.0 - slide) * -(PEEK_HEIGHT + 8.0)))
+                    .top(px(peek_top(slide)))
                     .h(px(PEEK_HEIGHT))
                     .opacity(slide)
                     .rounded(px(12.))
@@ -4082,7 +4114,12 @@ pub fn strip_peek(c: &Chrome, window_width: f32, controls: Vec<AnyElement>) -> A
                                     origin: PEEK_LEFT + PEEK_BORDER,
                                     width: window_width - 12.0 - PEEK_BORDER * 2.0,
                                     left: PEEK_CONTROLS_LEFT + controls_room,
-                                    right: 8.0,
+                                    right: crate::window::caption_buttons::strip_body_right(
+                                        c.layout,
+                                        crate::window::caption_buttons::platform(),
+                                        window_width - PEEK_LEFT - PEEK_BORDER,
+                                        8.0,
+                                    ),
                                     floating: true,
                                 },
                             )),
