@@ -770,6 +770,61 @@ mod mac {
         drive(&mut shot, "pinned-folder-open", steps, 260, 420);
     }
 
+    fn shoot_split_top_apps() {
+        for appearance in ["light", "dark"] {
+            let mut tabs: Vec<TabId> = Vec::new();
+            let mut shot = Shot::open(|host, window| {
+                host.dispatch(Action::UpdateSettings {
+                    patch: SettingsPatch::new().set("appearance", appearance),
+                    from_sync: false,
+                });
+                for (url, title) in [
+                    ("https://mail.example/", "Mail"),
+                    ("https://chat.example/a", "Chat"),
+                    ("https://chat.example/b", "Chat"),
+                    ("https://notes.example/", "Notes"),
+                ] {
+                    let tab = host
+                        .store()
+                        .dispatch(Action::NewTab {
+                            window: window.clone(),
+                            tab: NewTab {
+                                url: Some(url.into()),
+                                ..NewTab::default()
+                            },
+                        })
+                        .expect("a new tab")
+                        .tab
+                        .expect("a tab id");
+                    host.dispatch(Action::UpdatePage {
+                        tab: tab.clone(),
+                        update: ardia_state::actions::PageUpdate {
+                            title: Some(title.into()),
+                            ..Default::default()
+                        },
+                    });
+                    tabs.push(tab);
+                }
+            });
+            for tab in &tabs[..3] {
+                shot.act(Action::SetPin {
+                    tab: tab.clone(),
+                    pin: Some(ardia_state::model::TabPin::TILE),
+                });
+            }
+            shot.act(Action::SplitTabs {
+                tabs: vec![tabs[1].clone(), tabs[2].clone()],
+                orientation: ardia_state::model::Orientation::Horizontal,
+            });
+            for (focus, label) in [(1, "left-focused"), (2, "right-focused"), (3, "other-page")] {
+                shot.act(Action::ActivateTab {
+                    tab: tabs[focus].clone(),
+                });
+                shot.save(&format!("split-top-apps-{appearance}-{label}"), 0, 240);
+            }
+        }
+    }
+
     fn shoot_grouping_across_a_nested_group() {
         let mut shot = Shot::open(|host, window| {
             let tabs = titled_tabs(host, window, 4);
@@ -1108,6 +1163,137 @@ mod mac {
         }
     }
 
+    struct ShotPanel(&'static str, gpui::Hsla);
+
+    impl gpui::Render for ShotPanel {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement, Styled};
+            gpui::div()
+                .size_full()
+                .p(gpui::px(12.0))
+                .flex()
+                .flex_col()
+                .gap(gpui::px(8.0))
+                .child(gpui::div().text_size(gpui::px(13.0)).child(self.0))
+                .child(
+                    gpui::div()
+                        .h(gpui::px(48.0))
+                        .rounded(gpui::px(8.0))
+                        .bg(self.1),
+                )
+        }
+    }
+
+    fn shoot_plugin_chrome_slots_and_docks() {
+        use ardia_state::docks::DockEdge;
+        use ardia_ui::chrome_slots::{self, Composition, Contribution, DockPanel, SlotId};
+        use gpui::{AppContext, IntoElement, ParentElement, Styled};
+        let mut shot = Shot::open(|host, window| {
+            for n in 0..4 {
+                let _ = host.store().dispatch(Action::NewTab {
+                    window: window.clone(),
+                    tab: NewTab {
+                        url: Some(format!("https://example.com/page/{n}")),
+                        background: true,
+                        ..NewTab::default()
+                    },
+                });
+            }
+        });
+        shot.save("plugin-chrome-stock", 0, 820);
+        let mut handles = Vec::new();
+        for (edge, name, color) in [
+            (DockEdge::Left, "Files", gpui::hsla(0.58, 0.6, 0.55, 0.5)),
+            (DockEdge::Right, "Chat", gpui::hsla(0.75, 0.6, 0.6, 0.5)),
+            (DockEdge::Right, "Notes", gpui::hsla(0.12, 0.7, 0.6, 0.5)),
+            (DockEdge::Top, "Timeline", gpui::hsla(0.33, 0.5, 0.5, 0.5)),
+            (DockEdge::Bottom, "Terminal", gpui::hsla(0.0, 0.0, 0.3, 0.6)),
+        ] {
+            handles.push(shot.cx.update(|cx| {
+                let view = cx.new(|_| ShotPanel(name, color));
+                chrome_slots::register_dock_panel(
+                    edge,
+                    DockPanel {
+                        id: name.to_lowercase().into(),
+                        title: name.into(),
+                        owner: "shots".into(),
+                        view: view.into(),
+                    },
+                    cx,
+                )
+            }));
+        }
+        handles.push(shot.cx.update(|cx| {
+            chrome_slots::register(
+                Contribution::new(
+                    "shots",
+                    SlotId::SidebarTabRow,
+                    Composition::Wrap,
+                    |_, inner| {
+                        gpui::div()
+                            .relative()
+                            .children(inner)
+                            .child(
+                                gpui::div()
+                                    .absolute()
+                                    .top(gpui::px(12.0))
+                                    .right(gpui::px(36.0))
+                                    .size(gpui::px(8.0))
+                                    .rounded_full()
+                                    .bg(gpui::hsla(0.0, 0.8, 0.55, 1.0)),
+                            )
+                            .into_any_element()
+                    },
+                ),
+                cx,
+            )
+        }));
+        shot.settle();
+        shot.save("plugin-chrome-docked", 0, 820);
+        let root = shot.cx.update(|cx| {
+            chrome_slots::register(
+                Contribution::new("shots", SlotId::WindowRoot, Composition::Replace, |_, _| {
+                    gpui::div()
+                        .size_full()
+                        .p(gpui::px(10.0))
+                        .flex()
+                        .flex_row()
+                        .gap(gpui::px(10.0))
+                        .bg(gpui::hsla(0.6, 0.15, 0.12, 1.0))
+                        .child(gpui::div().w(gpui::px(260.0)).h_full().relative().child(
+                            chrome_slots::native_slot(Some(SlotId::SidebarRoot.as_str().into())),
+                        ))
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .h_full()
+                                .rounded(gpui::px(12.0))
+                                .bg(gpui::hsla(0.6, 0.1, 0.95, 1.0)),
+                        )
+                        .child(gpui::div().w(gpui::px(320.0)).h_full().child(
+                            chrome_slots::native_slot(Some(SlotId::DockRight.as_str().into())),
+                        ))
+                        .into_any_element()
+                }),
+                cx,
+            )
+        });
+        shot.settle();
+        shot.save("plugin-chrome-root-replaced", 0, 820);
+        shot.cx.update(|cx| {
+            root.dispose(cx);
+            for handle in handles {
+                handle.dispose(cx);
+            }
+        });
+        shot.settle();
+        shot.save("plugin-chrome-restored", 0, 820);
+    }
+
     fn save_around(shot: &mut Shot, name: &str, selectors: &[&str]) {
         for _ in 0..10 {
             shot.cx.advance_clock(std::time::Duration::from_millis(100));
@@ -1249,6 +1435,7 @@ mod mac {
             return;
         }
         let films: &[(&str, fn())] = &[
+            ("plugin-chrome", shoot_plugin_chrome_slots_and_docks),
             (
                 "site-auto-pip",
                 shoot_automatic_picture_in_picture_in_site_controls,
@@ -1292,6 +1479,7 @@ mod mac {
             ("split-pane-reorder", film_a_split_pane_reordered),
             ("split-pane-drag-out", film_a_split_pane_dragged_out),
             ("tab-switcher-split", shoot_the_tab_switcher_over_a_split),
+            ("split-top-apps", shoot_split_top_apps),
             ("pinned-folder-open", film_a_pinned_folder_opening),
             ("top-app-split", film_a_top_app_dragged_into_split_view),
             (

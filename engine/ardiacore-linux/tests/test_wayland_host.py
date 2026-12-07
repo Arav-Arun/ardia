@@ -76,6 +76,16 @@ class WaylandHostTests(unittest.TestCase):
         self.assertEqual(registered, 'shares_display ? connection_.get() : nullptr')
         self.assertRegex(platform, r'if \(shares_display\) \{\s*use_threaded_polling = true;')
 
+    def test_a_shared_display_is_read_before_chromium_has_a_window(self):
+        platform = added_lines(PATCH.read_text(), 'ui/ozone/platform/wayland/ozone_platform_wayland.cc')
+        shared = platform.index('SetArdiaWaylandConnection(')
+        started = platform.index('connection_->event_source()->StartProcessingEvents();')
+        self.assertLess(shared, started)
+        self.assertRegex(
+            platform[shared:],
+            r'if \(shares_display\) \{\s*connection_->event_source\(\)->StartProcessingEvents\(\);\s*\}',
+        )
+
     def test_the_polling_thread_never_waits_on_a_ui_thread_that_is_stopping_it(self):
         watcher = added_lines(PATCH.read_text(), 'ui/events/platform/wayland/wayland_event_watcher.cc')
         self.assertIn('base::WaitableEvent& ui_thread_stopping() { return ui_thread_stopping_; }', watcher)
@@ -129,6 +139,32 @@ class WaylandHostTests(unittest.TestCase):
         self.assertNotIn('ui/gfx/native_widget_types.h', header)
         self.assertIn('ui/gfx/native_ui_types.h', header)
 
+
+    def test_drags_over_a_page_cut_at_its_left_or_top_land_where_the_page_draws(self):
+        text = PATCH.read_text()
+        cc = 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc'
+        header = added_lines(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.h')
+        self.assertIn('void OnDragEnter(const gfx::PointF& point, int operations) override;', header)
+        self.assertIn('int OnDragMotion(const gfx::PointF& point, int operations) override;', header)
+        enter = patched_function(text, cc, 'void WaylandHostedWindow::OnDragEnter(')
+        self.assertIn('WaylandWindow::OnDragEnter(PointInPage(point), operations);', enter)
+        motion = patched_function(text, cc, 'int WaylandHostedWindow::OnDragMotion(')
+        self.assertIn('return WaylandWindow::OnDragMotion(PointInPage(point), operations);', motion)
+        shift = patched_function(text, cc, 'gfx::PointF WaylandHostedWindow::PointInPage(')
+        self.assertIn('gfx::Vector2dF(applied_clip_dip_.x(), applied_clip_dip_.y())', shift)
+        self.assertIn('applied_state().ui_scale', shift)
+        pointer = patched_function(text, cc, 'uint32_t WaylandHostedWindow::DispatchEvent(')
+        self.assertIn('gfx::Vector2dF shift(applied_clip_dip_.x(), applied_clip_dip_.y());', pointer)
+        committed = patched_function(text, cc, 'void WaylandHostedWindow::ClipRootSurface(')
+        self.assertIn('applied_clip_dip_ = clip;', committed)
+
+    def test_a_buffer_that_misses_a_held_resize_keeps_the_crop_it_was_drawn_for(self):
+        text = PATCH.read_text()
+        clip = patched_function(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc', 'void WaylandHostedWindow::ClipRootSurface(')
+        self.assertIn('const bool matches_held = held && buffer_size_px == expected_commit_size_px_;', clip)
+        self.assertIn('if (held && !matches_held) {\n      clip = applied_clip_dip_;', clip)
+        self.assertIn('const gfx::Rect visible = gfx::IntersectRects(clip, gfx::Rect(size_dip));', clip)
+        self.assertNotIn('IntersectRects(clip_dip_', clip)
 
     def test_chrome_links_one_wayland_util_through_the_shared_library(self):
         gn = added_lines(PATCH.read_text(), 'third_party/wayland/BUILD.gn')

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use ardia_engine::{DownloadCommand, NativeViewHandle, PermissionResult};
+use ardia_engine::{
+    AutofillPromptAction, DownloadCommand, NativeViewHandle, PasswordPromptAction, PermissionResult,
+};
 use ardia_state::new_tab_extensions::NewTabChoice;
 use ardia_state::{Action, BrowserStore, ProfileId, TabId, WindowId};
 use ardia_theme::IconTheme;
@@ -49,6 +51,60 @@ pub struct OpenWindowTarget {
     pub background: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CastCommand {
+    Show(TabId),
+    Start { tab: TabId, device: String },
+    Stop { tab: TabId, device: String },
+    Source { tab: TabId, screen: bool },
+    StopRoute(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IntroMusicCommand {
+    Play { muted: bool },
+    SetMuted(bool),
+    Stop { fade: f64 },
+    SaveMuted(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateCommand {
+    SetAutomatic(bool),
+    SetChannel(UpdateChannel),
+    Check,
+    Install,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageEngineCommand {
+    OpenIn {
+        tab: TabId,
+        engine: ardia_state::model::PageEngine,
+    },
+    Toggle(TabId),
+    Reset(TabId),
+    SetMode(ardia_state::settings::EngineMode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportCommand {
+    Start {
+        source: String,
+        profile: ProfileId,
+    },
+    RefreshBrowsers,
+    Run(Box<crate::host_data::ImportPlan>),
+    Cancel,
+    ForgetKeys,
+    OpenFullDiskAccess,
+    OpenExtensionStorePages {
+        profile: ProfileId,
+        urls: Vec<String>,
+    },
+    NoteStorePagesOpened,
+}
+
 pub trait UiHost: Send + Sync + 'static {
     fn store(&self) -> &Arc<BrowserStore>;
     fn dispatch(&self, action: Action);
@@ -72,13 +128,14 @@ pub trait UiHost: Send + Sync + 'static {
     fn stop_finding(&self, tab_id: TabId);
     fn toggle_devtools(&self, tab_id: TabId);
     fn enter_pip(&self, tab_id: TabId);
-    fn show_cast(&self, tab_id: TabId);
     fn share_tab(&self, tab_id: TabId);
     fn copy_screenshot(&self, tab_id: TabId);
     fn tab_native_views(&self, tab_id: TabId) -> Option<HostTabView>;
     fn tracks_page_slots(&self) -> bool {
         false
     }
+    fn set_mounted_viewports(&self, _window: WindowId, _tabs: Vec<TabId>) {}
+    fn set_chrome_recoverable(&self, _window: WindowId, _recoverable: bool) {}
     fn page_slots(
         &self,
         _window: WindowId,
@@ -109,7 +166,7 @@ pub trait UiHost: Send + Sync + 'static {
     fn resolve_password_prompt(
         &self,
         tab_id: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     );
@@ -117,17 +174,16 @@ pub trait UiHost: Send + Sync + 'static {
         &self,
         tab_id: TabId,
         _generation: u64,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
         self.resolve_password_prompt(tab_id, action, username, password);
     }
-    fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: String);
+    fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: AutofillPromptAction);
     fn execute_extension_action(&self, tab_id: TabId, extension_id: String);
     fn open_little_ardia_in_main(&self, window_id: WindowId);
     fn open_utility_window(&self, kind: UtilityWindowKind);
-    fn start_import(&self, source: String, profile_id: ProfileId);
     fn request_window_close(&self, window_id: WindowId);
     fn register_gpui_window(&self, window_id: WindowId, handle: AnyWindowHandle);
     fn unregister_gpui_window(&self, window_id: WindowId);
@@ -151,6 +207,12 @@ pub trait UiHost: Send + Sync + 'static {
     fn new_tab_home(&self, _window_id: &WindowId) -> NewTabChoice {
         NewTabChoice::without_extensions(&self.store().snapshot().settings)
     }
+
+    fn extension_new_tab_page(&self, _window_id: &WindowId, _tab_id: &TabId) -> Option<String> {
+        None
+    }
+
+    fn opened_new_tab_home(&self, _tab_id: &TabId, _home: &NewTabChoice) {}
 
     fn settle_new_tab_home(&self, _window_id: &WindowId, _tab_id: &TabId) {}
 
@@ -179,11 +241,7 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn start_casting(&self, _tab_id: TabId, _device_id: String) {}
-
-    fn stop_casting(&self, _tab_id: TabId, _device_id: String) {}
-
-    fn set_cast_source(&self, _tab_id: TabId, _screen: bool) {}
+    fn cast_command(&self, _command: CastCommand) {}
 
     fn casting(&self, window_id: &WindowId) -> bool {
         !self.cast_routes(window_id).is_empty()
@@ -192,8 +250,6 @@ pub trait UiHost: Send + Sync + 'static {
     fn cast_routes(&self, _window_id: &WindowId) -> Vec<crate::host_data::CastRouteInfo> {
         Vec::new()
     }
-
-    fn stop_cast_route(&self, _route_id: String) {}
 
     fn move_extension(&self, _window_id: WindowId, _extension_id: String, _to: usize) {}
 
@@ -319,13 +375,7 @@ pub trait UiHost: Send + Sync + 'static {
         Some(Vec::new())
     }
 
-    fn refresh_import_browsers(&self) {}
-
-    fn run_import(&self, _plan: crate::host_data::ImportPlan) {}
-
-    fn cancel_import(&self) {}
-
-    fn forget_import_keys(&self) {}
+    fn import_command(&self, _command: ImportCommand) {}
 
     fn safari_access(&self) -> bool {
         false
@@ -356,12 +406,6 @@ pub trait UiHost: Send + Sync + 'static {
         let _ = tab_id;
         None
     }
-
-    fn open_full_disk_access_settings(&self) {}
-
-    fn open_extension_store_pages(&self, _profile_id: ProfileId, _urls: Vec<String>) {}
-
-    fn note_store_pages_opened(&self) {}
 
     fn note_theme_preset(&self, event: ThemePresetEvent) {
         let _ = event;
@@ -566,10 +610,10 @@ pub trait UiHost: Send + Sync + 'static {
     fn confirm_attached(
         &self,
         window: &mut gpui::Window,
+        cx: &mut App,
         question: Confirmation,
     ) -> futures::channel::oneshot::Receiver<bool> {
-        let _ = window;
-        self.confirm_in_window(WindowId::new(SETTINGS_WINDOW_ID), question)
+        prompt_confirmation(window, cx, &question)
     }
 
     fn confirm_in_window(
@@ -808,6 +852,10 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
+    fn frozen_picture_for_tab(&self, _window_id: &WindowId, _tab_id: &TabId) -> Option<Arc<Image>> {
+        None
+    }
+
     fn tab_picture(&self, _tab_id: &TabId) -> Option<Arc<gpui::RenderImage>> {
         None
     }
@@ -953,24 +1001,12 @@ pub trait UiHost: Send + Sync + 'static {
         let _ = window;
     }
 
-    fn play_intro_music(&self, muted: bool) {
-        let _ = muted;
-    }
-
-    fn set_intro_music_muted(&self, muted: bool) {
-        let _ = muted;
-    }
-
-    fn stop_intro_music(&self, fade: f64) {
-        let _ = fade;
+    fn intro_music(&self, command: IntroMusicCommand) {
+        let _ = command;
     }
 
     fn intro_music_muted(&self) -> bool {
         false
-    }
-
-    fn save_intro_music_muted(&self, muted: bool) {
-        let _ = muted;
     }
 
     fn official_plugins(&self) -> Option<Vec<OfficialPlugin>> {
@@ -981,21 +1017,13 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn set_automatic_updates(&self, on: bool) {
-        let _ = on;
+    fn update_command(&self, command: UpdateCommand) {
+        let _ = command;
     }
-
-    fn set_update_channel(&self, channel: UpdateChannel) {
-        let _ = channel;
-    }
-
-    fn check_for_updates(&self) {}
 
     fn pending_update(&self) -> Option<PendingUpdate> {
         None
     }
-
-    fn install_update(&self) {}
 
     fn plugin_detail(&self, name: &str) -> Option<PluginDetail> {
         let _ = name;
@@ -1104,25 +1132,13 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn open_page_in(&self, tab_id: TabId, engine: ardia_state::model::PageEngine) {
-        let _ = (tab_id, engine);
-    }
-
-    fn toggle_page_engine(&self, tab_id: TabId) {
-        let _ = tab_id;
-    }
-
-    fn reset_page_engine(&self, tab_id: TabId) {
-        let _ = tab_id;
+    fn page_engine_command(&self, command: PageEngineCommand) {
+        let _ = command;
     }
 
     fn retiring_page(&self, tab_id: TabId) -> Option<RetiringPage> {
         let _ = tab_id;
         None
-    }
-
-    fn set_engine_mode(&self, mode: ardia_state::settings::EngineMode) {
-        let _ = mode;
     }
 
     fn engine_mode_switching(&self) -> bool {
@@ -1148,6 +1164,14 @@ pub trait UiHost: Send + Sync + 'static {
     }
 
     fn offers_engine_choice(&self) -> bool {
+        false
+    }
+
+    fn offers_calendar(&self) -> bool {
+        false
+    }
+
+    fn offers_global_shortcut(&self) -> bool {
         false
     }
 
@@ -1185,6 +1209,14 @@ pub trait UiHost: Send + Sync + 'static {
 
     fn plugin_rows(&self) -> Vec<PluginRow> {
         Vec::new()
+    }
+
+    fn access_disclosures(&self) -> Vec<crate::plugins::disclosure::AccessDisclosure> {
+        Vec::new()
+    }
+
+    fn set_access_toggle(&self, change: crate::plugins::disclosure::AccessChange) {
+        let _ = change;
     }
 
     fn plugin_folder(&self) -> Option<String> {
@@ -1351,6 +1383,31 @@ pub struct Confirmation {
     pub message: String,
     pub confirm: String,
     pub destructive: bool,
+}
+
+pub fn prompt_confirmation(
+    window: &mut gpui::Window,
+    cx: &mut App,
+    question: &Confirmation,
+) -> futures::channel::oneshot::Receiver<bool> {
+    let level = if question.destructive {
+        gpui::PromptLevel::Critical
+    } else {
+        gpui::PromptLevel::Warning
+    };
+    let detail = (!question.message.is_empty()).then_some(question.message.as_str());
+    let buttons = [
+        gpui::PromptButton::ok(question.confirm.clone()),
+        gpui::PromptButton::cancel("Cancel"),
+    ];
+    let choice = window.prompt(level, &question.title, detail, &buttons, cx);
+    let (answer, reply) = futures::channel::oneshot::channel();
+    cx.foreground_executor()
+        .spawn(async move {
+            let _ = answer.send(choice.await.is_ok_and(|chosen| chosen == 0));
+        })
+        .detach();
+    reply
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1674,4 +1731,75 @@ pub enum PluginCommand {
     Restart,
     ShowLog,
     Remove,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Blank;
+
+    impl gpui::Render for Blank {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::Empty
+        }
+    }
+
+    fn remove_question() -> Confirmation {
+        Confirmation {
+            title: "Remove “Dark Reader”?".to_owned(),
+            message: String::new(),
+            confirm: "Remove".to_owned(),
+            destructive: true,
+        }
+    }
+
+    #[gpui::test]
+    fn an_attached_confirmation_asks_in_the_window_and_answers_with_the_button_chosen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| Blank);
+        let mut confirmed =
+            cx.update(|window, cx| prompt_confirmation(window, cx, &remove_question()));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt(),
+            Some(("Remove “Dark Reader”?".to_owned(), String::new())),
+            "the question shows in the window instead of being answered for the person"
+        );
+        assert_eq!(
+            confirmed.try_recv(),
+            Ok(None),
+            "nothing is decided before a click"
+        );
+        cx.simulate_prompt_answer("Remove");
+        cx.run_until_parked();
+        assert_eq!(confirmed.try_recv(), Ok(Some(true)));
+
+        let mut declined = cx.update(|window, cx| {
+            prompt_confirmation(
+                window,
+                cx,
+                &Confirmation {
+                    message: "Its data goes too.".to_owned(),
+                    ..remove_question()
+                },
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt(),
+            Some((
+                "Remove “Dark Reader”?".to_owned(),
+                "Its data goes too.".to_owned()
+            ))
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(declined.try_recv(), Ok(Some(false)));
+    }
 }

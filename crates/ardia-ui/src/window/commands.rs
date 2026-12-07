@@ -130,18 +130,17 @@ impl BrowserWindowView {
             return;
         }
         let home = self.host.new_tab_home(&self.window_id);
-        if let Some(url) = home.url {
-            self.dispatch(
-                Action::NewTab {
-                    window: self.window_id.clone(),
-                    tab: NewTab {
-                        url: Some(url),
-                        ..NewTab::default()
-                    },
+        if let Some(url) = home.url.clone() {
+            let before = self.active_tab().map(|t| t.id.clone());
+            self.host.dispatch(Action::NewTab {
+                window: self.window_id.clone(),
+                tab: NewTab {
+                    url: Some(url),
+                    ..NewTab::default()
                 },
-                window,
-                cx,
-            );
+            });
+            self.note_opened_new_tab_home(before.as_ref(), &home);
+            self.on_store(ardia_state::Topics::ALL, window, cx);
             return;
         }
         let before = self.active_tab().map(|t| t.id.clone());
@@ -207,6 +206,12 @@ impl BrowserWindowView {
         {
             ardia_telemetry::counts::count("peek_page_commands");
             return Some(page.clone());
+        }
+        if command.acts_on_peek()
+            && let Some(page) = self.focused_viewport_tab()
+        {
+            ardia_telemetry::counts::count("tab_viewport_page_commands");
+            return Some(page);
         }
         self.active_tab()
     }
@@ -1475,7 +1480,12 @@ impl BrowserWindowView {
             }
             Command::Cast => {
                 if let Some(tab) = tab {
-                    send(self, Msg::Cast(tab), window, cx);
+                    send(
+                        self,
+                        Msg::Cast(crate::host::CastCommand::Show(tab)),
+                        window,
+                        cx,
+                    );
                 }
             }
             Command::Share => {
@@ -1543,7 +1553,8 @@ impl BrowserWindowView {
                     .filter(|tab| self.state.tab(tab.as_str()).is_some())
                     .or(tab)
                 {
-                    self.host.toggle_page_engine(tab);
+                    self.host
+                        .page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
                 }
             }
             Command::ReportProblem => {

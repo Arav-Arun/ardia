@@ -1258,12 +1258,20 @@ impl AppCoordinator {
                 }
                 ardia_engine::ServiceTopic::CliControl => self.control_server_changed(&service),
                 ardia_engine::ServiceTopic::CliDevTools => {
-                    crate::control_ops::devtools::route(&service.payload)
+                    let for_a_plugin = self
+                        .plugins_v3()
+                        .is_some_and(|plugins| plugins.route_cdp(&service.payload));
+                    if !for_a_plugin {
+                        crate::control_ops::devtools::route(&service.payload);
+                    }
                 }
                 ardia_engine::ServiceTopic::EngineCounts => {
                     crate::telemetry_events::note_engine_counts(&service.payload)
                 }
                 ardia_engine::ServiceTopic::PagePressed => self.note_page_press(&service.payload),
+                _ if service.topic == crate::peek_links::ENGINE_LINK_TOPIC => {
+                    self.engine_link_opened(&service.payload)
+                }
                 _ => log::debug!("engine service event {}", service.topic),
             },
             EngineEvent::ExtensionActionPopup { tab, popup } => {
@@ -1557,7 +1565,7 @@ impl AppCoordinator {
                     _ => owner.clone(),
                 }
             }
-            private => private.original().clone(),
+            private @ ProfileOwner::Private(_) => private.original().clone(),
         });
         let outcome = match self.store.dispatch(Action::OpenWindow {
             kind,

@@ -39,10 +39,10 @@ pub struct TestAppContext {
     pub foreground_executor: ForegroundExecutor,
     #[doc(hidden)]
     pub dispatcher: TestDispatcher,
-    test_platform: Rc<TestPlatform>,
-    text_system: Arc<TextSystem>,
-    fn_name: Option<&'static str>,
-    on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
+    pub(crate) test_platform: Rc<TestPlatform>,
+    pub(crate) text_system: Arc<TextSystem>,
+    pub(crate) fn_name: Option<&'static str>,
+    pub(crate) on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
     #[doc(hidden)]
     pub app: Rc<AppCell>,
 }
@@ -710,6 +710,21 @@ impl TestAppContext {
     }
 
     #[allow(missing_docs)]
+    pub fn simulate_native_view_focused(&self, window: AnyWindowHandle, id: crate::NativeViewId) {
+        self.test_window(window).simulate_native_view_focused(id);
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_key_down_before_native_view(
+        &self,
+        window: AnyWindowHandle,
+        event: crate::KeyDownEvent,
+    ) -> bool {
+        self.test_window(window)
+            .simulate_key_down_before_native_view(event)
+    }
+
+    #[allow(missing_docs)]
     pub fn take_woken_native_views(
         &self,
         window: AnyWindowHandle,
@@ -721,6 +736,12 @@ impl TestAppContext {
     pub fn set_refuses_native_view_wakes(&self, window: AnyWindowHandle, refuses: bool) {
         self.test_window(window)
             .set_refuses_native_view_wakes(refuses);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_native_view_placements_shown(&self, window: AnyWindowHandle, shown: bool) {
+        self.test_window(window)
+            .set_native_view_placements_shown(shown);
     }
 
     /// Returns a stream of notifications whenever the Entity is updated.
@@ -981,6 +1002,11 @@ impl VisualTestContext {
         self.cx.test_window(self.window).0.lock().deep_color
     }
 
+    #[allow(missing_docs)]
+    pub fn window_kind(&mut self) -> crate::WindowKind {
+        self.cx.test_window(self.window).0.lock().kind.clone()
+    }
+
     /// Read the document path off the window (set by `Window#set_document_path`)
     pub fn document_path(&mut self) -> Option<std::path::PathBuf> {
         self.cx
@@ -1109,6 +1135,17 @@ impl VisualTestContext {
         self.cx.test_window(self.window).titlebar_double_clicks()
     }
 
+    #[allow(missing_docs)]
+    pub fn window_minimizes(&self) -> usize {
+        self.cx.test_window(self.window).minimizes()
+    }
+
+    #[allow(missing_docs)]
+    pub fn titlebar_double_click_counter(&self) -> impl Fn() -> usize + 'static {
+        let window = self.cx.test_window(self.window);
+        move || window.titlebar_double_clicks()
+    }
+
     /// Returns the bounds of the element with the given debug selector.
     ///
     /// Returns `None` in builds without `debug_assertions`, which don't record
@@ -1130,6 +1167,7 @@ impl VisualTestContext {
         self.update(|window, cx| {
             let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
+            crate::fast::retained::draw_outside_frames(window);
             window.invalidator.set_phase(DrawPhase::Prepaint);
             let mut element = Drawable::new(f(window, cx));
             element.layout_as_root(space.into(), window, cx);

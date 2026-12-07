@@ -259,6 +259,8 @@ pub struct Callbacks {
 pub struct X11WindowState {
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
+    transients: FxHashSet<xproto::Window>,
+    role: crate::linux::toplevel_role::ToplevelRole,
     client: X11ClientStatePtr,
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
@@ -271,7 +273,9 @@ pub struct X11WindowState {
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    pub(crate) renderer: Option<WgpuRenderer>,
+    pub(crate) fast_composition: crate::fast::composition::x11::Composition,
+    pub(crate) fast_window_move: crate::fast::x11_window_move::WindowMove,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
@@ -316,7 +320,7 @@ impl X11WindowState {
 pub(crate) struct X11WindowStatePtr {
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
-    xcb: Rc<XCBConnection>,
+    pub(crate) xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
     pub(crate) native_views: Rc<super::X11NativeViews>,
 }
@@ -643,7 +647,8 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
+            let role = crate::linux::toplevel_role::ToplevelRole::of(&params.kind);
+            if role.parented {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
                     // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
                     // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
@@ -662,17 +667,19 @@ impl X11WindowState {
                 }
             }
 
-            let parent = if params.kind == WindowKind::Dialog
-                && let Some(parent) = parent_window
-            {
-                parent.add_child(x_window);
-
-                Some(parent)
-            } else {
-                None
+            let parent = match parent_window {
+                Some(parent) if role.modal => {
+                    parent.add_child(x_window);
+                    Some(parent)
+                }
+                Some(parent) if role.parented => {
+                    parent.add_transient(x_window);
+                    Some(parent)
+                }
+                _ => None,
             };
 
-            if params.kind == WindowKind::Dialog {
+            if role.dialog {
                 // _NET_WM_WINDOW_TYPE_DIALOG indicates that this is a dialog (floating) window
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html
                 check_reply(
@@ -685,7 +692,9 @@ impl X11WindowState {
                         &[atoms._NET_WM_WINDOW_TYPE_DIALOG],
                     ),
                 )?;
+            }
 
+            if role.modal {
                 // We set the modal state for dialog windows, so that the window manager
                 // can handle it appropriately (e.g., prevent interaction with the parent window
                 // while the dialog is open).
@@ -835,6 +844,8 @@ impl X11WindowState {
             Ok(Self {
                 parent,
                 children: FxHashSet::default(),
+                transients: FxHashSet::default(),
+                role,
                 client,
                 executor,
                 display,
@@ -844,6 +855,13 @@ impl X11WindowState {
                 bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
+                fast_composition: crate::fast::composition::x11::Composition::new(
+                    xcb,
+                    x_window,
+                    visual.depth,
+                    visual.id,
+                ),
+                fast_window_move: Default::default(),
                 atoms: *atoms,
                 input_handler: None,
                 active: false,
@@ -892,9 +910,22 @@ impl Drop for X11Window {
         let mut state = self.0.state.borrow_mut();
 
         if let Some(parent) = state.parent.as_ref() {
-            parent.state.borrow_mut().children.remove(&self.0.x_window);
+            let mut parent_state = parent.state.borrow_mut();
+            parent_state.children.remove(&self.0.x_window);
+            parent_state.transients.remove(&self.0.x_window);
         }
 
+        for transient in std::mem::take(&mut state.transients) {
+            check_reply(
+                || "X11 DeleteProperty WM_TRANSIENT_FOR for an orphaned floating window failed.",
+                self.0
+                    .xcb
+                    .delete_property(transient, state.atoms.WM_TRANSIENT_FOR),
+            )
+            .log_err();
+        }
+
+        crate::fast::composition::x11::Composition::destroy(&state.fast_composition);
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
@@ -1190,6 +1221,54 @@ impl X11WindowStatePtr {
         state.children.insert(child);
     }
 
+    pub fn add_transient(&self, transient: xproto::Window) {
+        self.state.borrow_mut().transients.insert(transient);
+    }
+
+    fn follow_floating_parent(&self) {
+        let (role, client) = {
+            let state = self.state.borrow();
+            (state.role, state.client.get_client())
+        };
+        if !role.parented || role.modal {
+            return;
+        }
+        let Some(parent) = client.and_then(|client| client.floating_parent_for(self.x_window))
+        else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        if state
+            .parent
+            .as_ref()
+            .is_some_and(|current| current.x_window == parent.x_window)
+        {
+            return;
+        }
+        if let Some(previous) = state.parent.take() {
+            previous
+                .state
+                .borrow_mut()
+                .transients
+                .remove(&self.x_window);
+        }
+        parent.add_transient(self.x_window);
+        let transient_for = state.atoms.WM_TRANSIENT_FOR;
+        state.parent = Some(parent.clone());
+        drop(state);
+        check_reply(
+            || "X11 ChangeProperty32 moving WM_TRANSIENT_FOR for a floating window failed.",
+            self.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                transient_for,
+                xproto::AtomEnum::WINDOW,
+                &[parent.x_window],
+            ),
+        )
+        .log_err();
+    }
+
     pub fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
         !state.children.is_empty()
@@ -1399,6 +1478,7 @@ impl X11WindowStatePtr {
         if !is_resize && let Some(ref mut fun) = callbacks.moved {
             fun();
         }
+        crate::fast::popup_host::x11::moved(self);
 
         Ok(())
     }
@@ -1416,6 +1496,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_active(&self, focus: bool) {
+        crate::fast::popup_host::x11::activated(self, focus);
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1468,7 +1549,7 @@ impl X11WindowStatePtr {
 }
 
 impl X11Window {
-    fn draw_scene(&self, scene: &Scene) -> bool {
+    pub(crate) fn draw_scene(&self, scene: &Scene) -> bool {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
@@ -1645,6 +1726,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
+        self.0.follow_floating_parent();
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
@@ -1922,6 +2004,31 @@ impl PlatformWindow for X11Window {
         self.0.native_views.set_focused_callback(callback);
     }
 
+    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
+        let full_scene = scene.scene();
+        crate::fast::composition::x11::draw_composed(self, scene);
+        self.0.native_views.scene_drawn(full_scene);
+    }
+
+    fn enable_window_composition(&self) -> anyhow::Result<()> {
+        crate::fast::composition::x11::enable_window_composition(self)
+    }
+
+    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
+        crate::fast::composition::x11::create_native_surface(self)
+    }
+
+    fn set_composition_order(
+        &self,
+        fast_surfaces: &[gpui::PlatformCompositionSurface],
+    ) -> anyhow::Result<()> {
+        crate::fast::composition::x11::set_composition_order(self, fast_surfaces)
+    }
+
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0
             .state
@@ -1970,6 +2077,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn start_window_move(&self) {
+        if crate::fast::x11_window_move::started(&self.0) {
+            return;
+        }
         const MOVERESIZE_MOVE: u32 = 8;
         self.send_moveresize(MOVERESIZE_MOVE).log_err();
     }

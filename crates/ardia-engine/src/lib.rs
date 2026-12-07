@@ -131,6 +131,9 @@ pub trait BrowserEngine {
     fn app_owns_windows(&self) -> bool {
         false
     }
+    fn reports_quit_cancelled(&self) -> bool {
+        false
+    }
     fn attach_app_window(
         &self,
         native: NativeWindowHandle,
@@ -343,6 +346,11 @@ pub trait BrowserEngine {
 
     fn set_video_upscaling(&self, enabled: bool) -> EngineResult<()> {
         self.global(GlobalCommand::SetVideoUpscaling { enabled })
+    }
+
+    fn set_link_keys(&self, peek: &str, split: &str) -> EngineResult<()> {
+        let _ = (peek, split);
+        Err(EngineError::Unsupported("set the link peek keys"))
     }
 
     fn resolve_permission(

@@ -1,5 +1,6 @@
 pub mod alert;
 pub mod bookmarks_bar;
+pub mod chrome_slots;
 pub mod content;
 pub mod host;
 pub mod host_data;
@@ -17,6 +18,7 @@ pub mod ntp;
 pub mod omnibox;
 pub mod onboarding;
 pub mod pages;
+pub mod platform_copy;
 pub mod plugins;
 pub mod popovers;
 pub mod press_telemetry;
@@ -26,6 +28,7 @@ pub mod profiles;
 pub mod report;
 pub mod scale;
 pub mod settings;
+pub mod shell_widgets;
 pub mod sidebar;
 pub mod site;
 pub mod store_link;
@@ -49,7 +52,7 @@ pub use host::{
     DownloadSettings, HostTabView, LoginItemState, NativeMenuItem, OnboardingRecord,
     OnboardingSystem, OnboardingSystemChoice, OpenWindowTarget, PageCommand, PluginRow,
     ProfileFlagKind, ProfileFlags, TextPrompt, ThemePresetEvent, UiHost, UtilityWindowKind,
-    WindowCorner, bind_global_keybindings,
+    WindowCorner, bind_global_keybindings, prompt_confirmation,
 };
 pub use mock::{HostCall, MockUiHost};
 pub use pages::InternalPage;
@@ -136,7 +139,7 @@ pub fn open_little_ardia_window(
         ardia_telemetry::counts::count("little_ardia_fits_below_saved_size");
     }
     let bounds = window::frame_bounds(little.frame.as_ref(), size_points, cx);
-    let options = window::window_options(window::WindowSpec {
+    let mut options = window::window_options(window::WindowSpec {
         bounds,
         title: "Little Ardia",
         lights: primitives::theme_bridge::traffic_light_origin(
@@ -151,6 +154,7 @@ pub fn open_little_ardia_window(
         resizable: true,
         deep_color: false,
     });
+    options.kind = window::floating_kind();
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);
     let handle = cx.open_window(options, move |window, cx| {
@@ -229,6 +233,7 @@ fn open_settings(
 ) -> anyhow::Result<AnyWindowHandle> {
     let mut options = utility_options("Settings", placement, settings::SETTINGS_MIN_SIZE, true, cx);
     options.show = show;
+    options.kind = window::floating_kind();
     settings::section_telemetry::note_open_asked();
     let handle = cx.open_window(options, move |window, cx| {
         profiled::watch_window(ardia_profile::FrameSlot::Settings, window, cx);
@@ -281,6 +286,7 @@ fn open_import(
         cx,
     );
     options.show = show;
+    options.kind = window::floating_kind();
     let handle = cx.open_window(options, move |window, cx| {
         cx.new(|cx| import::ImportWindowView::new(host, window, cx))
     })?;

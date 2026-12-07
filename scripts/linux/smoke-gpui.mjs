@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
@@ -25,7 +25,11 @@ Verifies a packaged Linux GPUI Ardia build end to end under Xvfb, or natively on
      - with --wayland, the page on screen: grim finds the smoke page's colour pattern filling its viewport
        (wayland-page.png beside smoke-gpui.md), swaymsg clicks its field through the seat's cursor and the
        page counts exactly one click, wtype types into it through a virtual keyboard and the page sees the
-       text exactly once, and the browser process maps only the packaged lib/ardia/libwayland-client.so.0
+       text exactly once, a right-click on the sidebar opens its context menu over the page and Escape shows
+       the page through that area again (wayland-menu.png, wayland-menu-closed.png), with New Tab set to the
+       command bar Ctrl+T over the page shows the bar over it and Escape shows the whole page again
+       (wayland-command-bar.png, wayland-command-bar-closed.png), and the browser process maps
+       only the packaged lib/ardia/libwayland-client.so.0
      - quit (quitting=true, clean exit code 0)
   4. Checks scratch-data/logs/launch.log for app start failures.
   When Ardia dies from a signal before opening its socket, it runs once more under gdb
@@ -47,6 +51,9 @@ Options:
   --allow-unpainted      report a page that loaded but never reached the screen as WARN instead of FAIL, for an
                          engine that isn't this commit's own (Linux CI's nearest engine); a screen that can't be
                          read still fails
+  --allow-chrome-input-gap
+                         with --wayland, report Ardia ignoring input while no web page is open as WARN instead of
+                         FAIL, for an engine that isn't this commit's own (Linux CI's nearest engine)
   --compositor           run on a compositing display (composited-start): reuse the compositing manager that owns
                          _NET_WM_CM_S<default screen> or start xcompmgr and wait for it, so Chromium sees a
                          compositing desktop as on GNOME, KDE and XWayland and hosted pages take the frame-hint path;
@@ -73,6 +80,7 @@ export function parseArgs(argv) {
     noSandbox: false,
     compositor: false,
     allowUnpainted: false,
+    allowChromeInputGap: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -98,6 +106,7 @@ export function parseArgs(argv) {
     else if (flag === "--no-sandbox") options.noSandbox = true;
     else if (flag === "--compositor") options.compositor = true;
     else if (flag === "--allow-unpainted") options.allowUnpainted = true;
+    else if (flag === "--allow-chrome-input-gap") options.allowChromeInputGap = true;
     else if (flag === "-h" || flag === "--help") options.help = true;
     else throw new Error(`unknown argument ${flag}`);
   }
@@ -411,7 +420,15 @@ const report = (params) => fetch("/event?" + new URLSearchParams({ ...params, se
 document.addEventListener("click", () => report({ type: "click", count: String(++clicks) }));
 field.addEventListener("focus", () => report({ type: "focus" }));
 field.addEventListener("input", () => report({ type: "input", value: field.value }));
-addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(() => report({ type: "ready", width: String(innerWidth), height: String(innerHeight), scale: String(devicePixelRatio) }))));
+let loaded = false;
+const reportLayout = () => report({ type: "ready", width: String(innerWidth), height: String(innerHeight), scale: String(devicePixelRatio) });
+addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(() => {
+  loaded = true;
+  reportLayout();
+})));
+addEventListener("resize", () => requestAnimationFrame(() => {
+  if (loaded) reportLayout();
+}));
 </script></body></html>`;
 
 function startSmokeServer() {
@@ -560,7 +577,7 @@ export function swayOutput(text) {
   return [x, y, width, height].every(Number.isInteger) ? { name: active[0].name, x, y, width, height, scale: active[0].scale ?? 1 } : null;
 }
 
-export async function startSway(runtimeDir, { command = "sway", swaymsg = "swaymsg", timeoutMs = 15_000, output = SWAY_OUTPUT } = {}) {
+export async function startSway(runtimeDir, { command = "sway", swaymsg = "swaymsg", timeoutMs = 15_000, output = SWAY_OUTPUT, onSpawn = null } = {}) {
   mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   chmodSync(runtimeDir, 0o700);
   const config = join(runtimeDir, "sway.config");
@@ -595,6 +612,7 @@ export async function startSway(runtimeDir, { command = "sway", swaymsg = "swaym
       if (exitInfo) return;
     }
   };
+  onSpawn?.({ stop, log: () => log });
   const tail = () => log.trim().split(/\r?\n/).slice(-5).join(" | ");
   const said = () => (tail() ? `: ${tail()}` : "");
   const deadline = Date.now() + timeoutMs;
@@ -889,6 +907,40 @@ export function findPage(image, viewport) {
   return { ok: true, page, field, solid };
 }
 
+export function pageShare({ width, pixels }, box, [r, g, b] = PAGE_COLOR, tolerance = 8) {
+  let page = 0;
+  let total = 0;
+  for (let y = box.y; y < box.y + box.height; y += 1) {
+    for (let x = box.x; x < box.x + box.width; x += 1) {
+      const at = (y * width + x) * 3;
+      total += 1;
+      if (Math.abs(pixels[at] - r) <= tolerance && Math.abs(pixels[at + 1] - g) <= tolerance && Math.abs(pixels[at + 2] - b) <= tolerance) page += 1;
+    }
+  }
+  return total ? page / total : 0;
+}
+
+export function menuBoxOverPage(page, scale) {
+  const unit = (points) => Math.round(points * scale);
+  const cursor = { x: page.x - unit(24), y: page.y + unit(160) };
+  return { cursor, box: { x: page.x + unit(8), y: cursor.y + unit(16), width: unit(60), height: unit(100) } };
+}
+
+export function coveredPagePixels({ width, pixels }, page, colours = [PAGE_COLOR, FIELD_COLOR], tolerance = 8) {
+  let covered = 0;
+  for (let y = page.y; y < page.y + page.height; y += 1) {
+    for (let x = page.x; x < page.x + page.width; x += 1) {
+      const at = (y * width + x) * 3;
+      const shown = colours.some(([r, g, b]) => Math.abs(pixels[at] - r) <= tolerance && Math.abs(pixels[at + 1] - g) <= tolerance && Math.abs(pixels[at + 2] - b) <= tolerance);
+      if (!shown) covered += 1;
+    }
+  }
+  return covered;
+}
+
+export const COMMAND_BAR_MIN_POINTS = 20_000;
+export const ESCAPE_KEYS = ["-s", "1000", "-k", "Escape"];
+
 export function libwaylandPaths(maps) {
   const paths = new Set();
   for (const line of maps.split("\n")) {
@@ -942,11 +994,45 @@ async function waitUntil(test, timeoutMs, what, exited) {
   }
 }
 
-export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, exited, results, tools = {} }) {
+export const NEW_TAB_KEYS = ["-s", "1000", "-M", "ctrl", "-k", "t", "-m", "ctrl"];
+
+export async function verifyWaylandChromeInput({ sway, listTabs, exited, results, allowGap = false, tools = {} }) {
+  const env = clientEnv(sway);
+  const before = (await listTabs()).length;
+  await runTool(tools.wtype ?? "wtype", NEW_TAB_KEYS, env, "wtype", 30_000);
+  let count = before;
+  const deadline = Date.now() + (tools.stageTimeoutMs ?? 15_000);
+  while (Date.now() < deadline) {
+    if (exited()) throw new Error(`Ardia exited (code=${exited().code}) while waiting for Ctrl+T to open a tab`);
+    count = (await listTabs()).length;
+    if (count > before) break;
+    await waitTick(150);
+  }
+  if (count <= before) {
+    const gap = `chrome input: wtype typed Ctrl+T into Ardia while no web page was open, but it still has ${count} tab(s), so the app read none of its Wayland input`;
+    if (!allowGap) throw new Error(gap);
+    results.push(`WARN  ${gap} (allowed by --allow-chrome-input-gap)`);
+    return;
+  }
+  results.push(`PASS  chrome input: with no web page open, wtype typed Ctrl+T into Ardia and it opened a tab (${before} -> ${count})`);
+}
+
+const positive = (value) => Number.isFinite(value) && value > 0;
+
+export function latestViewport(reports) {
+  for (let index = reports.length - 1; index >= 0; index -= 1) {
+    const width = Number(reports[index].width);
+    const height = Number(reports[index].height);
+    const scale = Number(reports[index].scale);
+    if (positive(width) && positive(height)) return { width, height, scale: positive(scale) ? scale : 1 };
+  }
+  return null;
+}
+
+export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, exited, results, setSettings = async () => {}, tools = {} }) {
   const env = clientEnv(sway);
   const swaymsg = (...args) => runTool(tools.swaymsg ?? "swaymsg", ["-s", sway.ipc, ...args], env, "swaymsg");
-  const ready = await waitUntil(() => server.events("ready")[0], 20_000, "the smoke page to report its layout", exited);
-  const viewport = { width: Number(ready.width), height: Number(ready.height), scale: Number(ready.scale) || 1 };
+  await waitUntil(() => latestViewport(server.events("ready")), 20_000, "the smoke page to report a valid layout", exited);
   const capture = join(sway.runtimeDir, "frame.ppm");
   let image = null;
   let frame = { ok: false, why: "grim took no frame" };
@@ -955,13 +1041,14 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     rmSync(capture, { force: true });
     await runTool(tools.grim ?? "grim", ["-t", "ppm", capture], env, "grim");
     image = parsePpm(readFileSync(capture));
-    frame = findPage(image, viewport);
+    frame = findPage(image, latestViewport(server.events("ready")));
     if (frame.ok) break;
     await waitTick(250);
   }
   if (image) writeFileSync(join(outRoot, "wayland-page.png"), encodePng(image));
   if (!frame.ok) throw new Error(`grim: ${frame.why} (wayland-page.png)`);
   const { page, field } = frame;
+  const viewport = latestViewport(server.events("ready"));
   results.push(`PASS  grim: the page's colour pattern fills its ${page.width}x${page.height} viewport at (${page.x},${page.y}) on the ${image.width}x${image.height} output, ${(frame.solid * 100).toFixed(1)}% solid (wayland-page.png)`);
 
   const pointer = await holdVirtualPointer(sway);
@@ -973,7 +1060,7 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     await swaymsg("seat", "-", "cursor", "press", "button1");
     await waitTick(50);
     await swaymsg("seat", "-", "cursor", "release", "button1");
-    await waitUntil(() => server.events("click").length > 0, 10_000, "the page to count a click", exited);
+    await waitUntil(() => server.events("click").length > 0, tools.stageTimeoutMs ?? 10_000, "the page to count a click", exited);
     await waitTick(500);
     const clicks = server.events("click").length;
     if (clicks !== 1) throw new Error(`pointer: one swaymsg click at (${x},${y}) reached the page ${clicks} times`);
@@ -981,7 +1068,7 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
 
     await runTool(tools.wtype ?? "wtype", ["-s", "1000", "-d", "30", TYPED_TEXT], env, "wtype", 60_000);
     const typed = () => server.events("input").at(-1)?.value;
-    await waitUntil(() => typed() === TYPED_TEXT || (typed() ?? "").length > TYPED_TEXT.length, 15_000, `the page to see '${TYPED_TEXT}' typed`, exited).catch((error) => {
+    await waitUntil(() => typed() === TYPED_TEXT || (typed() ?? "").length > TYPED_TEXT.length, tools.stageTimeoutMs ?? 15_000, `the page to see '${TYPED_TEXT}' typed`, exited).catch((error) => {
       throw new Error(`keyboard: ${error.message} (it holds '${typed() ?? ""}')`);
     });
     await waitTick(500);
@@ -993,6 +1080,67 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     const settledClicks = server.events("click").length;
     if (settledClicks !== 1) throw new Error(`pointer: one swaymsg click at (${x},${y}) reached the page ${settledClicks} times by the end of the keyboard stage`);
     results.push(`PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled`);
+
+    const { cursor, box } = menuBoxOverPage(page, viewport.scale);
+    const capture = async (name) => {
+      rmSync(capture.path, { force: true });
+      await runTool(tools.grim ?? "grim", ["-t", "ppm", capture.path], env, "grim");
+      const shot = parsePpm(readFileSync(capture.path));
+      writeFileSync(join(outRoot, name), encodePng(shot));
+      return shot;
+    };
+    capture.path = join(sway.runtimeDir, "menu.ppm");
+    await swaymsg("seat", "-", "cursor", "set", String(cursor.x), String(cursor.y));
+    await waitTick(150);
+    await swaymsg("seat", "-", "cursor", "press", "button3");
+    await waitTick(50);
+    await swaymsg("seat", "-", "cursor", "release", "button3");
+    let covered = 0;
+    const menuDeadline = Date.now() + (tools.stageTimeoutMs ?? 5_000);
+    while (Date.now() < menuDeadline) {
+      covered = 1 - pageShare(await capture("wayland-menu.png"), box);
+      if (covered >= 0.9) break;
+      await waitTick(200);
+    }
+    if (covered < 0.9) throw new Error(`menu: a right-click on the sidebar at (${cursor.x},${cursor.y}) opened no menu over the page: only ${(covered * 100).toFixed(1)}% of the ${box.width}x${box.height} box at (${box.x},${box.y}) isn't the page (wayland-menu.png)`);
+    results.push(`PASS  menu: the sidebar's context menu draws over the page, covering ${(covered * 100).toFixed(1)}% of the ${box.width}x${box.height} box at (${box.x},${box.y}) (wayland-menu.png)`);
+    await runTool(tools.wtype ?? "wtype", ESCAPE_KEYS, env, "wtype");
+    let shown = 0;
+    const closeDeadline = Date.now() + (tools.stageTimeoutMs ?? 5_000);
+    while (Date.now() < closeDeadline) {
+      shown = pageShare(await capture("wayland-menu-closed.png"), box);
+      if (shown >= 0.98) break;
+      await waitTick(200);
+    }
+    if (shown < 0.98) throw new Error(`menu: after Escape only ${(shown * 100).toFixed(1)}% of the box at (${box.x},${box.y}) shows the page again (wayland-menu-closed.png)`);
+    results.push(`PASS  menu: Escape closed it and the page shows through the whole box again (wayland-menu-closed.png)`);
+    const clicksAfterMenu = server.events("click").length;
+    if (clicksAfterMenu !== 1) throw new Error(`menu: opening and closing the sidebar menu reached the page: it now counts ${clicksAfterMenu} clicks`);
+
+    await setSettings({ newTabOpens: "commandBar" });
+    const inputsBeforeBar = server.events("input").length;
+    await runTool(tools.wtype ?? "wtype", NEW_TAB_KEYS, env, "wtype");
+    const barMinimum = Math.round(COMMAND_BAR_MIN_POINTS * viewport.scale * viewport.scale);
+    let barPixels = 0;
+    const barDeadline = Date.now() + (tools.stageTimeoutMs ?? 5_000);
+    while (Date.now() < barDeadline) {
+      barPixels = coveredPagePixels(await capture("wayland-command-bar.png"), page);
+      if (barPixels >= barMinimum) break;
+      await waitTick(200);
+    }
+    if (barPixels < barMinimum) throw new Error(`command bar: Ctrl+T over the page with New Tab set to the command bar left only ${barPixels} of the page's pixels covered, under the ${barMinimum} the bar draws (wayland-command-bar.png)`);
+    results.push(`PASS  command bar: Ctrl+T over the page opened the command bar over it, covering ${barPixels} of the page's pixels (wayland-command-bar.png)`);
+    await runTool(tools.wtype ?? "wtype", ESCAPE_KEYS, env, "wtype");
+    let leftCovered = barPixels;
+    const barCloseDeadline = Date.now() + (tools.stageTimeoutMs ?? 5_000);
+    while (Date.now() < barCloseDeadline) {
+      leftCovered = coveredPagePixels(await capture("wayland-command-bar-closed.png"), page);
+      if (leftCovered <= page.width * page.height * 0.02) break;
+      await waitTick(200);
+    }
+    if (leftCovered > page.width * page.height * 0.02) throw new Error(`command bar: after Escape ${leftCovered} of the page's pixels are still covered (wayland-command-bar-closed.png)`);
+    results.push(`PASS  command bar: Escape closed it and the page shows whole again (wayland-command-bar-closed.png)`);
+    if (server.events("input").length !== inputsBeforeBar) throw new Error(`command bar: Ctrl+T and Escape reached the page's field`);
   } finally {
     pointer.close();
   }
@@ -1207,7 +1355,7 @@ export async function quitOnceReady(dataDir, { signal = null, until = Date.now()
   return false;
 }
 
-export function captureBacktrace(launch, debuggerPath, outRoot, deadline = 180_000, drive = null) {
+export function captureBacktrace(launch, debuggerPath, outRoot, deadline = 180_000, drive = null, onFamily = null) {
   const [command, args] = backtraceCommand({ debuggerPath, launcher: launch.launcher, args: launch.args, xvfb: launch.xvfb, compositor: launch.compositor });
   return new Promise((resolvePromise) => {
     let text = "";
@@ -1217,6 +1365,7 @@ export function captureBacktrace(launch, debuggerPath, outRoot, deadline = 180_0
     let driving = Promise.resolve();
     const child = spawn(command, args, { cwd: launch.cwd, env: launch.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const family = child.pid ? watchProcessFamily(child.pid, { marker: launch.env?.[RUN_MARKER] }) : null;
+    if (family) onFamily?.(family);
     const drained = Promise.all([once(child.stdout, "close"), once(child.stderr, "close")]).catch(() => {});
     const finish = (lines) => {
       if (settled) return;
@@ -1394,11 +1543,85 @@ export async function runSmoke(options) {
   let quitSent = false;
   let exited = null;
   let sway = null;
+  let swayStarting = null;
   let swayRuntime = null;
   const stdoutPath = join(outRoot, "stdout.log");
   const stderrPath = join(outRoot, "stderr.log");
   const summaryPath = join(outRoot, "smoke-gpui.md");
   const resultsPath = join(outRoot, "results.json");
+  let interrupted = false;
+  let tornDown = null;
+  const teardown = () =>
+    (tornDown ??= (async () => {
+      try {
+        if (client) client.close();
+        if (family) await family.stop();
+        if (server) await server.close().catch(() => {});
+        try {
+          const swayHandle = sway ?? swayStarting;
+          if (swayHandle) {
+            try {
+              writeFileSync(join(outRoot, "sway.log"), swayHandle.log(), "utf8");
+            } catch (error) {
+              results.push(`INFO  could not write sway.log: ${error.message}`);
+            }
+            await swayHandle.stop();
+          }
+        } finally {
+          if (swayRuntime) rmSync(swayRuntime, { recursive: true, force: true });
+        }
+        if (scratch) {
+          try {
+            rmSync(scratch, { recursive: true, force: true });
+          } catch (error) {
+            results.push(`INFO  could not remove the unpacked package: ${error.message}`);
+          }
+        }
+        for (const kept of ["logs", "session.json"]) {
+          if (!existsSync(join(dataDir, kept))) continue;
+          try {
+            cpSync(join(dataDir, kept), join(keptData, kept), { recursive: true });
+          } catch (error) {
+            results.push(`INFO  could not keep ${kept} from the scratch profile: ${error.message}`);
+          }
+        }
+        writeFileSync(stdoutPath, stdoutText, "utf8");
+        writeFileSync(stderrPath, stderrText, "utf8");
+        const markdown = ["### Linux GPUI smoke", "```", ...results, "```", ""].join("\n");
+        writeFileSync(summaryPath, markdown, "utf8");
+        writeFileSync(resultsPath, JSON.stringify({ ok: !results.some((line) => line.startsWith("FAIL")), results }, null, 2) + "\n", "utf8");
+        for (const line of results) console.log(line);
+        const launchLog = join(dataDir, "logs/launch.log");
+        if (existsSync(launchLog)) {
+          const tail = readFileSync(launchLog, "utf8").split(/\r?\n/).slice(-60);
+          if (tail.some(Boolean)) {
+            console.log("--- launch.log ---");
+            for (const line of tail) console.log(line);
+          }
+        }
+        if (stderrText.trim()) {
+          const tail = stderrText.split(/\r?\n/).slice(-60);
+          console.log("--- stderr (tail) ---");
+          for (const line of tail) console.log(line);
+        }
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    })());
+  const stopOn = (signal) => () => {
+    if (interrupted) return;
+    interrupted = true;
+    results.push(`FAIL  interrupted by ${signal}`);
+    teardown().finally(() => process.exit(128 + osConstants.signals[signal]));
+  };
+  const trackFamily = (watched) => {
+    family = watched;
+    if (interrupted) watched.stop().catch(() => {});
+  };
+  const onTerminate = stopOn("SIGTERM");
+  const onInterrupt = stopOn("SIGINT");
+  process.on("SIGTERM", onTerminate);
+  process.on("SIGINT", onInterrupt);
 
   try {
     let layout;
@@ -1420,7 +1643,13 @@ export async function runSmoke(options) {
         throw new Error(`'${layout.runtime}' has no ${SHARED_WAYLAND_LIBRARY}, so this engine can't run pages natively on Wayland`);
       }
       swayRuntime = mkdtempSync(join(tmpdir(), "ardia-sway-"));
-      sway = await startSway(swayRuntime, { command: options.sway ?? "sway", swaymsg: options.swaymsg ?? "swaymsg" });
+      sway = await startSway(swayRuntime, {
+        command: options.sway ?? "sway",
+        swaymsg: options.swaymsg ?? "swaymsg",
+        onSpawn: (handle) => {
+          swayStarting = handle;
+        },
+      });
       results.push(`PASS  headless sway serving ${sway.name} on a ${sway.output.width}x${sway.output.height} output (${sway.output.name ?? "headless"}), with no X display`);
     }
 
@@ -1503,6 +1732,16 @@ export async function runSmoke(options) {
     }
     results.push(`PASS  status -> started=${status.started}, windows=${status.windows}, engine=${status.engine}`);
 
+    let chromeId = 1000;
+    if (sway) {
+      const listTabs = async () => {
+        chromeId += 1;
+        const listed = await client.request(chromeId, "list_tabs", {});
+        return Array.isArray(listed) ? listed : [];
+      };
+      await verifyWaylandChromeInput({ sway, listTabs, exited: () => exitInfo, results, allowGap: options.allowChromeInputGap, tools: { wtype: options.wtype, stageTimeoutMs: options.stageTimeoutMs } });
+    }
+
     const opened = await client.request(3, "new_tab", { url: server.url });
     if (!opened || !opened.tab) throw new Error("new_tab returned no tab id");
 
@@ -1528,8 +1767,13 @@ export async function runSmoke(options) {
     results.push(`PASS  new_tab + list_tabs -> loaded ${loadedTab.id} (${loadedTab.url}, title='${loadedTab.title}', hits=${server.hits()}, total tabs=${tabs.length})`);
 
     if (sway) {
-      const tools = { swaymsg: options.swaymsg, grim: options.grim, wtype: options.wtype, procRoot: options.procRoot, frameTimeoutMs: options.frameTimeoutMs };
-      await verifyWaylandPage({ sway, server, outRoot, runtime: layout.runtime, pids: () => (family ? family.pids() : []), exited: () => exitInfo, results, tools });
+      const tools = { swaymsg: options.swaymsg, grim: options.grim, wtype: options.wtype, procRoot: options.procRoot, frameTimeoutMs: options.frameTimeoutMs, stageTimeoutMs: options.stageTimeoutMs };
+      const setSettings = async (values) => {
+        const set = await client.request(reqId, "settings.set", { values });
+        reqId += 1;
+        return set;
+      };
+      await verifyWaylandPage({ sway, server, outRoot, runtime: layout.runtime, pids: () => (family ? family.pids() : []), exited: () => exitInfo, results, setSettings, tools });
     } else {
       const display = options.xvfb
         ? xDisplayOf(markedEnvirons(env[RUN_MARKER]), process.env)
@@ -1611,76 +1855,27 @@ export async function runSmoke(options) {
     }
     const afterQuit = launch && connected && quitSent && crashedBeforeSocket(exitInfo);
     const beforeSocket = launch && !connected && crashedBeforeSocket(exitInfo);
-    if (afterQuit || beforeSocket) {
+    if (!interrupted && (afterQuit || beforeSocket)) {
       if (client) client.close();
       client = null;
       if (family) await family.stop();
       family = null;
+      if (interrupted) throw error;
       rmSync(join(dataDir, SOCKET_NAME), { force: true });
       const retry = { ...launch, env: { ...launch.env, [RUN_MARKER]: randomUUID() } };
       if (afterQuit) {
         results.push("INFO  rerunning Ardia under the debugger to catch the crash after quit");
         const until = Date.now() + 240_000;
-        results.push(...(await captureBacktrace(retry, options.debugger ?? "gdb", outRoot, 240_000, (signal) => quitOnceReady(dataDir, { signal, until }))));
+        results.push(...(await captureBacktrace(retry, options.debugger ?? "gdb", outRoot, 240_000, (signal) => quitOnceReady(dataDir, { signal, until }), trackFamily)));
       } else {
-        results.push(...(await captureBacktrace(retry, options.debugger ?? "gdb", outRoot)));
+        results.push(...(await captureBacktrace(retry, options.debugger ?? "gdb", outRoot, 180_000, null, trackFamily)));
       }
     }
     throw error;
   } finally {
-    try {
-      if (client) client.close();
-      if (family) await family.stop();
-      if (server) await server.close().catch(() => {});
-      try {
-        if (sway) {
-          try {
-            writeFileSync(join(outRoot, "sway.log"), sway.log(), "utf8");
-          } catch (error) {
-            results.push(`INFO  could not write sway.log: ${error.message}`);
-          }
-          await sway.stop();
-        }
-      } finally {
-        if (swayRuntime) rmSync(swayRuntime, { recursive: true, force: true });
-      }
-      if (scratch) {
-        try {
-          rmSync(scratch, { recursive: true, force: true });
-        } catch (error) {
-          results.push(`INFO  could not remove the unpacked package: ${error.message}`);
-        }
-      }
-      for (const kept of ["logs", "session.json"]) {
-        if (!existsSync(join(dataDir, kept))) continue;
-        try {
-          cpSync(join(dataDir, kept), join(keptData, kept), { recursive: true });
-        } catch (error) {
-          results.push(`INFO  could not keep ${kept} from the scratch profile: ${error.message}`);
-        }
-      }
-      writeFileSync(stdoutPath, stdoutText, "utf8");
-      writeFileSync(stderrPath, stderrText, "utf8");
-      const markdown = ["### Linux GPUI smoke", "```", ...results, "```", ""].join("\n");
-      writeFileSync(summaryPath, markdown, "utf8");
-      writeFileSync(resultsPath, JSON.stringify({ ok: !results.some((line) => line.startsWith("FAIL")), results }, null, 2) + "\n", "utf8");
-      for (const line of results) console.log(line);
-      const launchLog = join(dataDir, "logs/launch.log");
-      if (existsSync(launchLog)) {
-        const tail = readFileSync(launchLog, "utf8").split(/\r?\n/).slice(-60);
-        if (tail.some(Boolean)) {
-          console.log("--- launch.log ---");
-          for (const line of tail) console.log(line);
-        }
-      }
-      if (stderrText.trim()) {
-        const tail = stderrText.split(/\r?\n/).slice(-60);
-        console.log("--- stderr (tail) ---");
-        for (const line of tail) console.log(line);
-      }
-    } finally {
-      rmSync(dataDir, { recursive: true, force: true });
-    }
+    await teardown();
+    process.off("SIGTERM", onTerminate);
+    process.off("SIGINT", onInterrupt);
   }
 }
 

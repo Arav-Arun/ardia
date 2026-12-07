@@ -127,6 +127,23 @@ pub const CONTROL_GLASS_ID: &str = "control-glass";
 pub const PANEL_GLASS_ID: &str = "panel-glass";
 pub const PINNED_GRID_GLASS_GROUP: u64 = 0x7069_6e6e_6564_6772;
 
+pub fn liquid_glass_shell(corner: f32, tint: gpui::Hsla) -> Div {
+    div()
+        .relative()
+        .rounded(px(corner))
+        .shadow(glass_shadow(GlassShadowSize::Panel))
+        .shadow_outside_only()
+        .child(
+            liquid_glass()
+                .id(PANEL_GLASS_ID)
+                .absolute()
+                .inset_0()
+                .rounded(px(corner))
+                .style(LiquidGlassStyle::Regular)
+                .tint(Rgba::from(tint)),
+        )
+}
+
 pub fn pinned_grid_glass_group(profile: &str) -> u64 {
     let mut hash = PINNED_GRID_GLASS_GROUP;
     for byte in profile.as_bytes() {
@@ -275,6 +292,20 @@ pub fn surface_rim(dark: bool, radius: f32, rim: [f32; 2]) -> Vec<gpui::AnyEleme
     } else {
         vec![edge((rim[0], 0.), (rim[1], 1.))]
     }
+}
+
+pub fn widget_glass(fill: RgbaColor, dark: bool, radius: f32, available: bool) -> Div {
+    if !available {
+        return surface_glass(fill, dark, radius);
+    }
+    div().absolute().inset_0().rounded(px(radius)).child(
+        liquid_glass()
+            .absolute()
+            .inset_0()
+            .corner_radius(px(radius))
+            .style(LiquidGlassStyle::Regular)
+            .tint(glass_rgba(fill)),
+    )
 }
 
 pub fn panel_glass(look: &Look, radius: f32, fill: RgbaColor) -> Div {
