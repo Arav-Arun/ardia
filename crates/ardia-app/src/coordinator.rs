@@ -285,6 +285,7 @@ pub struct Bridge {
     pub(crate) page_slot_retries: HashMap<WindowId, std::time::Instant>,
     pub offscreen: crate::control_ops::offscreen::Offscreen,
     pub(crate) gpu_access: crate::gpu_access::GpuAccess,
+    pub(crate) windows_installer: Option<(u64, crate::windows_updates::Held)>,
     pub hidden: crate::hidden_windows::HiddenWindows,
     pub confirm_hold: Option<Vec<futures::channel::oneshot::Sender<bool>>>,
     pub control_wait_cap: Option<std::time::Duration>,
@@ -492,6 +493,8 @@ pub struct AppCoordinator {
     pub(crate) signal: HostSignal,
     pub(crate) icon_disk: Option<crate::favicons::DiskCache>,
     pub(crate) plugins: Mutex<Option<Arc<crate::plugins::PluginService>>>,
+    pub(crate) plugins_v3: Mutex<Option<Arc<crate::plugins::v3::Manager>>>,
+    pub(crate) plugin_ui: Arc<crate::plugins::v3::ui::ChannelSink>,
     pub(crate) user_scripts: Mutex<Option<Arc<crate::user_scripts::UserScripts>>>,
     #[cfg(any(unix, windows))]
     control_socket: Mutex<ControlSocketSlot>,
@@ -619,6 +622,8 @@ impl AppCoordinator {
             store_subscription: Mutex::new(None),
             signal: HostSignal::new(),
             plugins: Mutex::new(None),
+            plugins_v3: Mutex::new(None),
+            plugin_ui: Arc::default(),
             user_scripts: Mutex::new(None),
             #[cfg(any(unix, windows))]
             control_socket: Mutex::new(ControlSocketSlot::default()),
@@ -767,6 +772,11 @@ impl AppCoordinator {
         if let Some(plugins) = plugins {
             plugins.stop_all();
         }
+        let programmable = self.plugins_v3.lock().take();
+        if let Some(programmable) = programmable {
+            programmable.shutdown();
+        }
+        self.plugin_ui.disconnect();
         self.stop_control_socket();
     }
 
@@ -1041,8 +1051,22 @@ impl AppCoordinator {
         );
         let config_dir = service.folders().config_dir.clone();
         *self.plugins.lock() = Some(service);
+        self.start_plugins_v3(data_dir, scratch);
         crate::config_problems::start(self);
         crate::config_theme::start(self, config_dir);
+    }
+
+    fn start_plugins_v3(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
+        let manager = crate::plugins::v3::create(self, data_dir, scratch);
+        let previous = self.plugins_v3.lock().replace(Arc::clone(&manager));
+        if let Some(previous) = previous {
+            previous.shutdown();
+        }
+        crate::plugins::v3::start_in_background(&manager);
+    }
+
+    pub fn plugins_v3(&self) -> Option<Arc<crate::plugins::v3::Manager>> {
+        self.plugins_v3.lock().clone()
     }
 
     pub fn start_plugins_async(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
@@ -1051,6 +1075,7 @@ impl AppCoordinator {
         service.begin_async_start();
         let config_dir = service.folders().config_dir.clone();
         *self.plugins.lock() = Some(service.clone());
+        self.start_plugins_v3(data_dir, scratch);
         crate::config_problems::start(self);
         crate::config_theme::start(self, config_dir);
         let bg_service = service.clone();
@@ -2997,6 +3022,7 @@ impl AppCoordinator {
     }
 
     pub fn request_quit(&self) {
+        self.disarm_held_update("another quit was asked for");
         if let Some(attempt) = self.claim_quit_attempt(false) {
             self.continue_quit(attempt);
         }
@@ -3035,6 +3061,9 @@ impl AppCoordinator {
         if from_system {
             self.system_quit.lock().bind_app(id);
         }
+        if fresh {
+            self.drop_held_update_if(|held_for, _| held_for != id, "a new quit began");
+        }
         fresh.then_some(id)
     }
 
@@ -3063,8 +3092,155 @@ impl AppCoordinator {
         };
         if let Some(ended) = ended {
             self.effect(ShellEffect::DismissQuitQuestion { attempt: ended.id });
+            self.drop_update_held_for(ended.id);
         }
         ended
+    }
+
+    fn drop_update_held_for(&self, attempt: u64) {
+        self.drop_held_update_if(
+            |held_for, _| held_for == attempt,
+            "the quit ended without quitting",
+        );
+    }
+
+    fn drop_held_update_if(
+        &self,
+        drops: impl FnOnce(u64, &crate::windows_updates::Held) -> bool,
+        why: &str,
+    ) -> bool {
+        let dropped = self
+            .bridge
+            .lock()
+            .windows_installer
+            .take_if(|(held_for, held)| drops(*held_for, held));
+        if dropped.is_none() {
+            return false;
+        }
+        log::info!("[updater] {why}, so the held update won't install");
+        crate::updater::held_update_dropped();
+        true
+    }
+
+    pub(crate) fn disarm_held_update(&self, why: &str) -> bool {
+        self.drop_held_update_if(|_, _| true, why)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn drop_held_update_off_channel(&self, channel: ardia_ui::host::UpdateChannel) {
+        self.drop_held_update_if(
+            |_, held| held.channel() != channel,
+            "the update channel changed",
+        );
+    }
+
+    pub(crate) fn take_update_for_committed_quit(
+        &self,
+        channel: ardia_ui::host::UpdateChannel,
+    ) -> Option<crate::windows_updates::Held> {
+        let committed = self
+            .quit_attempt
+            .lock()
+            .as_ref()
+            .filter(|attempt| attempt.handed_to_engine)
+            .map(|attempt| attempt.id);
+        let (held_for, held) = self.bridge.lock().windows_installer.take()?;
+        if committed != Some(held_for) {
+            log::info!(
+                "[updater] Ardia is stopping without the quit the update asked for, so it won't install"
+            );
+            return None;
+        }
+        if held.channel() != channel {
+            log::info!("[updater] the held update is from another channel, so it won't install");
+            return None;
+        }
+        Some(held)
+    }
+
+    pub(crate) fn start_held_update_unless_engine_reports_cancel(&self, attempt: u64) -> bool {
+        let held_for_this_quit = self
+            .bridge
+            .lock()
+            .windows_installer
+            .as_ref()
+            .is_some_and(|(held_for, _)| *held_for == attempt);
+        if !held_for_this_quit
+            || self
+                .engine()
+                .is_some_and(|engine| engine.reports_quit_cancelled())
+        {
+            return false;
+        }
+        let held = self
+            .bridge
+            .lock()
+            .windows_installer
+            .take_if(|(held_for, _)| *held_for == attempt);
+        let Some((_, held)) = held else {
+            return false;
+        };
+        log::info!(
+            "[updater] this engine doesn't report a cancelled quit, so the installer starts now and gives up by itself if Ardia stays open"
+        );
+        crate::windows_updates::start_held(held).ok();
+        true
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn show_update_notice(&self, message: String) -> bool {
+        let state = self.store().snapshot();
+        let Some(window) = crate::approval_notices::notice_window(&state) else {
+            return false;
+        };
+        let now = ardia_state::store::now_ms();
+        self.dispatch_quietly(ardia_state::Action::PushToast {
+            window,
+            toast: ardia_state::windows::Toast {
+                id: ardia_ui::popovers::toast::next_toast_id(),
+                kind: ardia_state::windows::ToastKind::Error,
+                message,
+                action: None,
+                icon: None,
+                created_at: now,
+                expires_at: Some(now + ardia_ui::popovers::toast::TOAST_MS),
+            },
+        });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_quit_for_test(&self) -> u64 {
+        let attempt = self.claim_quit_attempt(false).unwrap_or_default();
+        self.mark_quit_handed(attempt);
+        attempt
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn hold_update_for_quit(
+        &self,
+        held: crate::windows_updates::Held,
+        active_channel: ardia_ui::host::UpdateChannel,
+    ) -> bool {
+        if held.channel() != active_channel {
+            log::info!(
+                "[updater] the channel changed while build {} was checked, so it won't install",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        }
+        let Some(attempt) = self.claim_quit_attempt(false) else {
+            log::info!(
+                "[updater] another quit is already under way, so build {} stays ready for Update",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        };
+        self.bridge.lock().windows_installer = Some((attempt, held));
+        self.continue_quit(attempt);
+        true
     }
 
     pub(crate) fn quit_attempt_is_live(&self, id: u64) -> bool {
@@ -3283,6 +3459,7 @@ impl AppCoordinator {
         };
         if !attempt.from_system {
             self.mark_quit_handed(attempt.id);
+            self.start_held_update_unless_engine_reports_cancel(attempt.id);
             let ended = self.system_quit.lock().committed_by_app();
             if ended.app != Some(attempt.id) {
                 self.engine_quit_ended(ended.app);
@@ -3857,26 +4034,6 @@ pub fn action_name(action: &Action) -> String {
     shown[..end].to_owned()
 }
 
-fn password_action(action: &str) -> Option<PasswordPromptAction> {
-    Some(match action {
-        "save" => PasswordPromptAction::Save,
-        "update" => PasswordPromptAction::Update,
-        "never" => PasswordPromptAction::Never,
-        "nope" | "notNow" => PasswordPromptAction::Nope,
-        "dismiss" => PasswordPromptAction::Dismiss,
-        _ => return None,
-    })
-}
-
-fn autofill_action(action: &str) -> Option<AutofillPromptAction> {
-    Some(match action {
-        "accept" => AutofillPromptAction::Accept,
-        "decline" => AutofillPromptAction::Decline,
-        "dismiss" => AutofillPromptAction::Dismiss,
-        _ => return None,
-    })
-}
-
 fn press_clock_seconds() -> f64 {
     #[cfg(target_os = "macos")]
     {
@@ -4025,20 +4182,16 @@ impl AppCoordinator {
         &self,
         tab: TabId,
         generation: Option<u64>,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
-        if self.webkit_resolve_password(&tab, &action, username.as_deref(), password.as_deref()) {
+        if self.webkit_resolve_password(&tab, action, username.as_deref(), password.as_deref()) {
             if self.bridge.lock().prompts.clear_password(&tab) {
                 self.publish_prompts(&tab);
             }
             return;
         }
-        let Some(action) = password_action(&action) else {
-            log::warn!("{action} isn't a password prompt answer");
-            return;
-        };
         let Some(shown) = self.bridge.lock().prompts.shown_password(&tab) else {
             log::info!("{tab} shows no password prompt to answer");
             return;
@@ -4436,12 +4589,6 @@ impl UiHost for AppCoordinator {
         });
     }
 
-    fn show_cast(&self, tab: TabId) {
-        self.with_engine_tab(&tab, "cast", |engine, id| {
-            engine.show_cast_dialog(id).map(|_| ())
-        });
-    }
-
     fn copy_screenshot(&self, tab: TabId) {
         if let Err(why) = self.capture_visible_page_in(&tab) {
             log::warn!("copy screenshot refused: {why}");
@@ -4460,30 +4607,28 @@ impl UiHost for AppCoordinator {
         self.share_url(&tab, &url);
     }
 
-    fn open_page_in(&self, tab_id: TabId, engine: ardia_state::model::PageEngine) {
-        self.open_page_in_engine(&tab_id, engine, Some(Some(engine)), true);
-    }
-
-    fn toggle_page_engine(&self, tab_id: TabId) {
-        self.toggle_engine_of(&tab_id);
+    fn page_engine_command(&self, command: ardia_ui::host::PageEngineCommand) {
+        use ardia_ui::host::PageEngineCommand;
+        match command {
+            PageEngineCommand::OpenIn { tab, engine } => {
+                self.open_page_in_engine(&tab, engine, Some(Some(engine)), true);
+            }
+            PageEngineCommand::Toggle(tab) => self.toggle_engine_of(&tab),
+            PageEngineCommand::Reset(tab) => {
+                let state = self.store.snapshot();
+                let url = state
+                    .tab(tab.as_str())
+                    .map(|tab| ardia_state::engines::current_url(tab).to_owned())
+                    .unwrap_or_default();
+                let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
+                self.open_page_in_engine(&tab, engine, Some(None), true);
+            }
+            PageEngineCommand::SetMode(mode) => self.change_engine_mode(mode),
+        }
     }
 
     fn retiring_page(&self, tab_id: TabId) -> Option<ardia_ui::host::RetiringPage> {
         self.retiring_page_of(&tab_id)
-    }
-
-    fn reset_page_engine(&self, tab_id: TabId) {
-        let state = self.store.snapshot();
-        let url = state
-            .tab(tab_id.as_str())
-            .map(|tab| ardia_state::engines::current_url(tab).to_owned())
-            .unwrap_or_default();
-        let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
-        self.open_page_in_engine(&tab_id, engine, Some(None), true);
-    }
-
-    fn set_engine_mode(&self, mode: ardia_state::settings::EngineMode) {
-        self.change_engine_mode(mode);
     }
 
     fn engine_mode_switching(&self) -> bool {
@@ -4492,6 +4637,14 @@ impl UiHost for AppCoordinator {
 
     fn offers_engine_choice(&self) -> bool {
         self.offers_webkit()
+    }
+
+    fn offers_calendar(&self) -> bool {
+        crate::calendar::has_system_source()
+    }
+
+    fn offers_global_shortcut(&self) -> bool {
+        crate::global_hotkey::WORKS_FROM_OTHER_APPS
     }
 
     fn webkit_passkey_access(&self) -> ardia_ui::settings::engines::PasskeyAccess {
@@ -4513,10 +4666,6 @@ impl UiHost for AppCoordinator {
     fn tracks_page_slots(&self) -> bool {
         self.engine()
             .is_some_and(|engine| engine.app_owns_windows())
-    }
-
-    fn pages_cover_overlays(&self) -> bool {
-        crate::boot::linux_pages_are_wayland_subsurfaces() && self.tracks_page_slots()
     }
 
     fn page_slots(
@@ -4556,10 +4705,13 @@ impl UiHost for AppCoordinator {
         self.mark_dirty();
     }
 
-    fn set_mounted_viewports(&self, window: WindowId, tabs: Vec<TabId>) {
+    fn set_mounted_viewports(&self, window: WindowId, mut tabs: Vec<TabId>) {
         if self.is_shutting_down() {
             return;
         }
+        let mut seen = std::collections::HashSet::new();
+        tabs.retain(|tab| seen.insert(tab.clone()));
+        tabs.truncate(ardia_ui::window::viewports::MAX_VIEWPORTS_PER_WINDOW);
         let mut bridge = self.bridge.lock();
         let known = bridge.mounted_viewports.get(&window);
         if known.map_or(tabs.is_empty(), |known| *known == tabs) {
@@ -4687,7 +4839,7 @@ impl UiHost for AppCoordinator {
     fn resolve_password_prompt(
         &self,
         tab: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
@@ -4698,21 +4850,17 @@ impl UiHost for AppCoordinator {
         &self,
         tab: TabId,
         generation: u64,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
         self.answer_password_prompt(tab, Some(generation), action, username, password);
     }
 
-    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: String) {
-        if self.webkit_resolve_autofill(&tab, prompt_id, &action) {
+    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: AutofillPromptAction) {
+        if self.webkit_resolve_autofill(&tab, prompt_id, action) {
             return;
         }
-        let Some(action) = autofill_action(&action) else {
-            log::warn!("{action} isn't an autofill answer");
-            return;
-        };
         if self.engine_tab_refuses(&tab, "answer autofill", |engine, id| {
             engine.resolve_autofill_prompt(id, prompt_id, action)
         }) {
@@ -4739,10 +4887,6 @@ impl UiHost for AppCoordinator {
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.effect(ShellEffect::OpenUtility(kind));
-    }
-
-    fn start_import(&self, source: String, profile_id: ProfileId) {
-        crate::import::start(self, source, profile_id);
     }
 
     fn request_window_close(&self, window_id: WindowId) {
@@ -5045,6 +5189,18 @@ impl UiHost for AppCoordinator {
         Some(service.folders().user_root().to_string_lossy().into_owned())
     }
 
+    fn access_disclosures(&self) -> Vec<ardia_ui::plugins::disclosure::AccessDisclosure> {
+        self.plugins_v3()
+            .map(|manager| manager.disclosures())
+            .unwrap_or_default()
+    }
+
+    fn set_access_toggle(&self, change: ardia_ui::plugins::disclosure::AccessChange) {
+        if let Some(manager) = self.plugins_v3() {
+            manager.set_toggle(&change.plugin, change.toggle, change.on, &change.reviewed);
+        }
+    }
+
     fn turn_plugin_off(&self, name: String) {
         if let Some(service) = self.plugins.lock().clone() {
             service.turn_plugin_off(&name);
@@ -5147,13 +5303,13 @@ impl UiHost for AppCoordinator {
         self.ask_in_window(&window_id, question)
     }
 
-    #[cfg(target_os = "macos")]
     fn confirm_attached(
         &self,
         window: &mut gpui::Window,
+        cx: &mut gpui::App,
         question: ardia_ui::Confirmation,
     ) -> futures::channel::oneshot::Receiver<bool> {
-        self.ask_attached(window, question)
+        self.ask_attached(window, cx, question)
     }
 
     fn clear_browsing_data(
@@ -5534,16 +5690,22 @@ impl UiHost for AppCoordinator {
         }
     }
 
-    fn play_intro_music(&self, muted: bool) {
-        crate::intro_music::play(muted, self.config.background);
-    }
-
-    fn set_intro_music_muted(&self, muted: bool) {
-        crate::intro_music::set_muted(muted);
-    }
-
-    fn stop_intro_music(&self, fade: f64) {
-        crate::intro_music::stop(fade);
+    fn intro_music(&self, command: ardia_ui::host::IntroMusicCommand) {
+        use ardia_ui::host::IntroMusicCommand;
+        match command {
+            IntroMusicCommand::Play { muted } => {
+                crate::intro_music::play(muted, self.config.background);
+            }
+            IntroMusicCommand::SetMuted(muted) => crate::intro_music::set_muted(muted),
+            IntroMusicCommand::Stop { fade } => crate::intro_music::stop(fade),
+            IntroMusicCommand::SaveMuted(muted) => {
+                if let Some(dir) = self.config.data_dir.clone() {
+                    std::thread::spawn(move || {
+                        crate::onboarding_doc::save_intro_music_muted(&dir, muted)
+                    });
+                }
+            }
+        }
     }
 
     fn intro_music_muted(&self) -> bool {
@@ -5551,12 +5713,6 @@ impl UiHost for AppCoordinator {
             .data_dir
             .as_deref()
             .is_some_and(crate::onboarding_doc::intro_music_muted)
-    }
-
-    fn save_intro_music_muted(&self, muted: bool) {
-        if let Some(dir) = self.config.data_dir.clone() {
-            std::thread::spawn(move || crate::onboarding_doc::save_intro_music_muted(&dir, muted));
-        }
     }
 
     fn install_id(&self) -> String {
@@ -5815,28 +5971,19 @@ impl UiHost for AppCoordinator {
         }))
     }
 
-    fn set_automatic_updates(&self, on: bool) {
+    fn update_command(&self, command: ardia_ui::host::UpdateCommand) {
+        use ardia_ui::host::UpdateCommand;
         let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_automatic(on));
-    }
-
-    fn set_update_channel(&self, channel: ardia_ui::host::UpdateChannel) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_channel(channel));
-    }
-
-    fn check_for_updates(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.check_now());
+        crate::updater::with(scratch, background, |updater| match command {
+            UpdateCommand::SetAutomatic(on) => updater.set_automatic(on),
+            UpdateCommand::SetChannel(channel) => updater.set_channel(channel),
+            UpdateCommand::Check => updater.check_now(),
+            UpdateCommand::Install => updater.install_now(),
+        });
     }
 
     fn pending_update(&self) -> Option<ardia_ui::host::PendingUpdate> {
         crate::updater::pending_update()
-    }
-
-    fn install_update(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.install_now());
     }
 
     fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
@@ -5954,16 +6101,30 @@ impl UiHost for AppCoordinator {
         self.cast_panel_for(tab_id)
     }
 
-    fn start_casting(&self, tab_id: TabId, device_id: String) {
-        self.cast_to(&tab_id, &device_id);
-    }
-
-    fn stop_casting(&self, tab_id: TabId, device_id: String) {
-        self.stop_cast(&tab_id, &device_id);
-    }
-
-    fn set_cast_source(&self, tab_id: TabId, screen: bool) {
-        self.choose_cast_source(&tab_id, screen);
+    fn cast_command(&self, command: ardia_ui::host::CastCommand) {
+        use ardia_ui::host::CastCommand;
+        match command {
+            CastCommand::Show(tab) => {
+                self.with_engine_tab(&tab, "cast", |engine, id| {
+                    engine.show_cast_dialog(id).map(|_| ())
+                });
+            }
+            CastCommand::Start { tab, device } => self.cast_to(&tab, &device),
+            CastCommand::Stop { tab, device } => self.stop_cast(&tab, &device),
+            CastCommand::Source { tab, screen } => self.choose_cast_source(&tab, screen),
+            CastCommand::StopRoute(route_id) => {
+                let Some(engine) = self.engine() else {
+                    return;
+                };
+                if let Err(problem) =
+                    engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
+                        route_id: route_id.clone(),
+                    })
+                {
+                    log::warn!("casting to {route_id} didn't stop: {problem}");
+                }
+            }
+        }
     }
 
     fn cast_routes(&self, _window_id: &WindowId) -> Vec<ardia_ui::host_data::CastRouteInfo> {
@@ -5977,17 +6138,6 @@ impl UiHost for AppCoordinator {
                 description: route.description.clone(),
             })
             .collect()
-    }
-
-    fn stop_cast_route(&self, route_id: String) {
-        let Some(engine) = self.engine() else {
-            return;
-        };
-        if let Err(problem) = engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
-            route_id: route_id.clone(),
-        }) {
-            log::warn!("casting to {route_id} didn't stop: {problem}");
-        }
     }
 
     fn move_extension(&self, window_id: WindowId, extension_id: String, to: usize) {
@@ -6060,20 +6210,22 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().import_browsers.clone()
     }
 
-    fn refresh_import_browsers(&self) {
-        crate::import::refresh_browsers(self);
-    }
-
-    fn run_import(&self, plan: ardia_ui::host_data::ImportPlan) {
-        crate::import::run_plan(self, plan);
-    }
-
-    fn cancel_import(&self) {
-        self.abort_import();
-    }
-
-    fn forget_import_keys(&self) {
-        self.forget_unlocked_keys();
+    fn import_command(&self, command: ardia_ui::host::ImportCommand) {
+        use ardia_ui::host::ImportCommand;
+        match command {
+            ImportCommand::Start { source, profile } => crate::import::start(self, source, profile),
+            ImportCommand::RefreshBrowsers => crate::import::refresh_browsers(self),
+            ImportCommand::Run(plan) => crate::import::run_plan(self, *plan),
+            ImportCommand::Cancel => self.abort_import(),
+            ImportCommand::ForgetKeys => self.forget_unlocked_keys(),
+            ImportCommand::OpenFullDiskAccess => {
+                crate::import_readers::open_full_disk_access_settings();
+            }
+            ImportCommand::OpenExtensionStorePages { profile, urls } => {
+                self.open_store_pages(&profile, &urls);
+            }
+            ImportCommand::NoteStorePagesOpened => self.mark_store_pages_opened(),
+        }
     }
 
     fn unlock_import(
@@ -6102,18 +6254,6 @@ impl UiHost for AppCoordinator {
             && std::env::var_os("HOME").is_some_and(|home| {
                 crate::import_readers::safari_has_access(std::path::Path::new(&home))
             })
-    }
-
-    fn open_full_disk_access_settings(&self) {
-        crate::import_readers::open_full_disk_access_settings();
-    }
-
-    fn open_extension_store_pages(&self, profile_id: ProfileId, urls: Vec<String>) {
-        self.open_store_pages(&profile_id, &urls);
-    }
-
-    fn note_store_pages_opened(&self) {
-        self.mark_store_pages_opened();
     }
 
     fn note_theme_preset(&self, event: ardia_ui::ThemePresetEvent) {
@@ -6491,12 +6631,6 @@ mod tests {
                 tab: TabId::new("t")
             }),
             "ActivateTab"
-        );
-        assert_eq!(password_action("notNow"), Some(PasswordPromptAction::Nope));
-        assert_eq!(password_action("bogus"), None);
-        assert_eq!(
-            autofill_action("accept"),
-            Some(AutofillPromptAction::Accept)
         );
         let tabs = |ids: &[&str]| ids.iter().map(|id| TabId::new(*id)).collect::<Vec<_>>();
         assert!(same_tabs(&tabs(&["a", "b"]), &tabs(&["b", "a"])));
