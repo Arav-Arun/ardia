@@ -247,6 +247,7 @@ jobs:
           components: clippy
           nextest: "true"
           metal: "true"
+          restore_times: "false"
       - name: Install film tools
         if: needs.plan.outputs.macos_attached == 'true'
         env:
@@ -264,6 +265,8 @@ jobs:
           restore-keys: |
             ${{ steps.env.outputs.key_prefix }}-clippy-main-${{ steps.env.outputs.lock }}-
             ${{ steps.env.outputs.key_prefix }}-clippy-main-
+      - name: Reuse Cargo artifacts for sources both target dirs built
+        run: python3 -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json "$RUNNER_TEMP/clippy-target/gpui-source-times.json"
       - name: Clippy and native tests
         env:
           ALL_TESTS: ${{ needs.plan.outputs.desktop == 'false' && '--all-tests' || '' }}
@@ -291,6 +294,9 @@ jobs:
           lock: ${{ steps.env.outputs.lock }}
           save: ${{ steps.env.outputs.save }}
           main_scope: ${{ steps.env.outputs.main_scope }}
+          crates: ${{ env.GPUI_CRATES }}
+      - if: steps.env.outputs.save == 'true'
+        run: python3 -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" "$RUNNER_TEMP/clippy-target/gpui-source-times.json" --crates "$GPUI_CRATES"
       - if: steps.env.outputs.save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -401,6 +407,26 @@ jobs:
         env:
           GPUI_ATTACHED_CAPTURE_DIR: ${{ runner.temp }}/gpui-attached-captures
         run: python -I scripts/ci/gpui-tests.py windows "$RUNNER_TEMP/windows.json" --crates "$GPUI_CRATES" --harnesses
+      - name: Windows window icon
+        if: needs.plan.outputs.full == 'true'
+        run: |
+          cargo test --locked -p gpui_windows --lib window_icon:: 2>&1 | tee "$RUNNER_TEMP/window-icon.log"
+          grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/window-icon.log"
+      - name: Windows foreign window shade
+        if: needs.plan.outputs.full == 'true'
+        run: |
+          cargo test --locked -p gpui_windows --lib foreign_window_shade:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/foreign-window-shade.log"
+          grep -q "test result: ok. 11 passed" "$RUNNER_TEMP/foreign-window-shade.log"
+      - name: Windows window frame
+        if: needs.plan.outputs.full == 'true'
+        run: |
+          cargo test --locked -p gpui_windows --lib window_frame:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/window-frame.log"
+          grep -q "test result: ok. 6 passed" "$RUNNER_TEMP/window-frame.log"
+      - name: Windows file dialogs
+        if: needs.plan.outputs.full == 'true'
+        run: |
+          cargo test --locked -p gpui_windows --lib dialog::tests:: -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/file-dialogs.log"
+          grep -q "test result: ok. 13 passed" "$RUNNER_TEMP/file-dialogs.log"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

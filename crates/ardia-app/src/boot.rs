@@ -650,11 +650,13 @@ pub fn hosted_coordinator(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            safe_mode: config.safe_mode,
             ..CoordinatorConfig::default()
         },
     );
@@ -729,11 +731,13 @@ fn run_standalone(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            safe_mode: config.safe_mode,
             ..CoordinatorConfig::default()
         },
     );
@@ -1167,6 +1171,7 @@ mod launch_session_counts {
             force_release_notes: false,
             kept_engine_dir: None,
             tab_freezing: true,
+            safe_mode: false,
         }
     }
 

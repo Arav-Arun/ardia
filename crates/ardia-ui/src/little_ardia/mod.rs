@@ -72,9 +72,16 @@ pub fn handles_command(id: &str) -> bool {
             | "nextProfile"
             | "previousProfile"
     ) || id.starts_with("switchProfile:")
+        || runs_in_the_app(id)
         || ardia_state::commands::Command::parse_id(id).is_some_and(|(command, arg)| {
             crate::settings::SettingsDestination::from_command(command, arg, None).is_some()
         })
+}
+
+fn runs_in_the_app(id: &str) -> bool {
+    matches!(id, "std:undo:" | "std:redo:")
+        && crate::window::command_home::home_of(id)
+            == Some(crate::window::command_home::CommandHome::App)
 }
 
 pub struct LittleArdiaWindowView {
@@ -462,7 +469,12 @@ impl LittleArdiaWindowView {
                             .active_tab(self.window_id.as_str())
                             .map(|t| t.id.clone())
                         {
-                            self.host.execute_extension_action(tab, id);
+                            self.host.extension_command(
+                                crate::host::ExtensionCommand::ExecuteAction {
+                                    tab,
+                                    extension_id: id,
+                                },
+                            );
                         }
                     }
                     ardia_state::omnibox::providers::ExtensionOpen::Options => {
@@ -786,6 +798,7 @@ impl LittleArdiaWindowView {
             }
             "littleArdia:copyLink" => self.copy_link(cx),
             "littleArdia:profileMenu" => {}
+            "std:undo:" | "std:redo:" => self.host.run_app_command(self.window_id.clone(), id),
             "copyUrl" => self.copy_url(cx),
             "reload" | "forceReload" => {
                 if let Some(tab) = tab {

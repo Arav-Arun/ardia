@@ -117,7 +117,7 @@ const REVIEWED: &[(&str, &str)] = &[
     ("plugins/process.rs spawn thread", "per-event"),
     ("plugins/process.rs spawn thread", "per-event"),
     ("plugins/service.rs stop_process_if thread", "no-telemetry"),
-    ("plugins/v3/mod.rs install_ui executor", "no-telemetry"),
+    ("plugins/v3/mod.rs watch_theme executor", "no-telemetry"),
     ("plugins/v3/ui.rs install executor", "per-event"),
     (
         "plugins/service/program_links.rs queue_program_job thread",
@@ -310,6 +310,7 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("plugins/service.rs commits", "token-captured"),
     ("plugins/service.rs outbox", "token-captured"),
     ("plugins/v3/host/cdp.rs closed_unseen", "data"),
+    ("plugins/v3/inspector/ledger.rs tail", "data"),
     ("plugins/v3/journal.rs pending", "data"),
     ("power_up.rs frames", "data"),
     ("program_control.rs queue", "token-captured"),

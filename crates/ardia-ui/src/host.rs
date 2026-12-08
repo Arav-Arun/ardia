@@ -105,6 +105,91 @@ pub enum ImportCommand {
     NoteStorePagesOpened,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtensionCommand {
+    ExecuteAction {
+        tab: TabId,
+        extension_id: String,
+    },
+    SetPinned {
+        window: WindowId,
+        extension_id: String,
+        pinned: bool,
+    },
+    ClosePopup(WindowId),
+    Remove {
+        window: WindowId,
+        extension_id: String,
+    },
+    Move {
+        window: WindowId,
+        extension_id: String,
+        to: usize,
+    },
+    ToggleSidePanel {
+        window: WindowId,
+        extension_id: String,
+    },
+    CloseSidePanel(WindowId),
+    ResolveInstall {
+        request_id: String,
+        accepted: bool,
+    },
+    SetPinDialog {
+        window: WindowId,
+        open: bool,
+    },
+    InstallCrx {
+        window: WindowId,
+        path: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenShareCommand {
+    AnswerRequest {
+        tab: TabId,
+        source: Option<String>,
+        audio: bool,
+    },
+    ShareTabWith {
+        tab: TabId,
+        shared: TabId,
+        audio: bool,
+    },
+    RequestRecording,
+    StopSharing(TabId),
+    ShareInstead {
+        capturer: TabId,
+        tab: TabId,
+    },
+    DismissBar {
+        capturer: TabId,
+        tab: TabId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncCommand {
+    Refresh,
+    SetType { data_type: String, on: bool },
+    SetOpenTabs(bool),
+    SetProfile { profile: ProfileId, on: bool },
+    SetProfileTabs { profile: ProfileId, on: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaptureCommand {
+    End(WindowId),
+    Scrolled(WindowId),
+    Refresh(WindowId),
+    Lookup {
+        window: WindowId,
+        ask: u64,
+        point: (f32, f32),
+    },
+}
+
 pub trait UiHost: Send + Sync + 'static {
     fn store(&self) -> &Arc<BrowserStore>;
     fn dispatch(&self, action: Action);
@@ -181,7 +266,7 @@ pub trait UiHost: Send + Sync + 'static {
         self.resolve_password_prompt(tab_id, action, username, password);
     }
     fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: AutofillPromptAction);
-    fn execute_extension_action(&self, tab_id: TabId, extension_id: String);
+    fn extension_command(&self, _command: ExtensionCommand) {}
     fn open_little_ardia_in_main(&self, window_id: WindowId);
     fn open_utility_window(&self, kind: UtilityWindowKind);
     fn request_window_close(&self, window_id: WindowId);
@@ -227,15 +312,9 @@ pub trait UiHost: Send + Sync + 'static {
         });
     }
 
-    fn set_extension_pinned(&self, _window_id: WindowId, _extension_id: String, _pinned: bool) {}
-
     fn extension_popup(&self, _window_id: &WindowId) -> Option<ExtensionPopupView> {
         None
     }
-
-    fn close_extension_popup(&self, _window_id: WindowId) {}
-
-    fn remove_extension(&self, _window_id: WindowId, _extension_id: String) {}
 
     fn cast_panel(&self, _tab_id: &TabId) -> Option<CastPanel> {
         None
@@ -251,15 +330,9 @@ pub trait UiHost: Send + Sync + 'static {
         Vec::new()
     }
 
-    fn move_extension(&self, _window_id: WindowId, _extension_id: String, _to: usize) {}
-
     fn side_panel(&self, _window_id: &WindowId) -> Option<crate::host_data::SidePanelView> {
         None
     }
-
-    fn toggle_side_panel(&self, _window_id: WindowId, _extension_id: String) {}
-
-    fn close_side_panel(&self, _window_id: WindowId) {}
 
     fn side_panel_wanted(&self, window_id: &WindowId) -> bool {
         self.side_panel(window_id).is_some()
@@ -272,15 +345,9 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn resolve_extension_install(&self, _request_id: String, _accepted: bool) {}
-
     fn pin_dialog_open(&self, _window_id: &WindowId) -> bool {
         false
     }
-
-    fn set_pin_dialog(&self, _window_id: WindowId, _open: bool) {}
-
-    fn install_crx(&self, _window_id: WindowId, _path: String) {}
 
     fn tab_capture(&self, _tab_id: &TabId) -> Option<crate::host_data::CaptureBadge> {
         None
@@ -326,9 +393,7 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn answer_display_request(&self, _tab_id: TabId, _source: Option<String>, _audio: bool) {}
-
-    fn share_tab_with(&self, _tab_id: TabId, _shared: TabId, _audio: bool) {}
+    fn screen_share_command(&self, _command: ScreenShareCommand) {}
 
     fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
         Vec::new()
@@ -337,8 +402,6 @@ pub trait UiHost: Send + Sync + 'static {
     fn screen_recording_allowed(&self) -> bool {
         false
     }
-
-    fn request_screen_recording(&self) {}
 
     fn display_thumbnails(
         &self,
@@ -352,12 +415,6 @@ pub trait UiHost: Send + Sync + 'static {
     fn share_bar(&self, _tab_id: &TabId) -> Option<(TabId, crate::media::share::TabShare)> {
         None
     }
-
-    fn stop_sharing(&self, _capturer: TabId) {}
-
-    fn share_instead(&self, _capturer: TabId, _tab_id: TabId) {}
-
-    fn dismiss_share_bar(&self, _capturer: TabId, _tab_id: TabId) {}
 
     fn pip_window_is_key(&self) -> bool {
         false
@@ -415,15 +472,7 @@ pub trait UiHost: Send + Sync + 'static {
         SyncStatus::default()
     }
 
-    fn refresh_sync_status(&self) {}
-
-    fn set_sync_type(&self, _data_type: String, _on: bool) {}
-
-    fn set_open_tabs_synced(&self, _on: bool) {}
-
-    fn set_profile_synced(&self, _profile: ProfileId, _on: bool) {}
-
-    fn set_profile_tabs_synced(&self, _profile: ProfileId, _on: bool) {}
+    fn sync_command(&self, _command: SyncCommand) {}
 
     fn sync_action(&self, action: crate::sync_api::SyncAction) -> crate::sync_api::SyncReply {
         let _ = action;
@@ -890,7 +939,7 @@ pub trait UiHost: Send + Sync + 'static {
         false
     }
 
-    fn end_capture(&self, _window_id: &WindowId) {}
+    fn capture_command(&self, _command: CaptureCommand) {}
 
     fn capture_area(
         &self,
@@ -900,12 +949,6 @@ pub trait UiHost: Send + Sync + 'static {
     ) -> bool {
         false
     }
-
-    fn capture_scrolled(&self, _window_id: &WindowId) {}
-
-    fn refresh_capture(&self, _window_id: &WindowId) {}
-
-    fn capture_lookup(&self, _window_id: &WindowId, _ask: u64, _point: (f32, f32)) {}
 
     fn capture_block(
         &self,
@@ -1032,6 +1075,23 @@ pub trait UiHost: Send + Sync + 'static {
 
     fn plugin_command(&self, name: &str, command: PluginCommand) {
         let _ = (name, command);
+    }
+
+    fn plugin_removal_identity(
+        &self,
+        name: &str,
+    ) -> Option<crate::plugins::model::RemovalIdentity> {
+        self.plugins()?.removal_identity(name)
+    }
+
+    fn remove_confirmed_plugin(
+        &self,
+        name: &str,
+        confirmed: &crate::plugins::model::RemovalIdentity,
+    ) -> crate::plugins::model::PluginRemoval {
+        self.plugins()
+            .map(|plugins| plugins.remove_plugin(name, confirmed))
+            .unwrap_or_default()
     }
 
     fn install_official_plugin(
@@ -1225,6 +1285,27 @@ pub trait UiHost: Send + Sync + 'static {
 
     fn turn_plugin_off(&self, name: String) {
         let _ = name;
+    }
+
+    fn turn_plugin_on(&self, name: String) {
+        if let Some(plugins) = self.plugins()
+            && !plugins.turn_on_approved(&name)
+        {
+            plugins.ask_consent(&name, crate::plugins::model::ConsentOwner::Settings);
+        }
+    }
+
+    fn plugin_programs(&self) -> Vec<crate::plugins::model::PluginPrograms> {
+        self.plugins()
+            .map(|plugins| plugins.plugin_programs())
+            .unwrap_or_default()
+    }
+
+    fn relink_programs(&self, plugin: &str) -> Result<(), String> {
+        self.plugins().map_or_else(
+            || Err("This plugin has no programs.".to_owned()),
+            |plugins| plugins.relink_programs(plugin),
+        )
     }
 
     fn download_settings(&self, profile: &ProfileId) -> Option<DownloadSettings> {
@@ -1580,6 +1661,7 @@ pub enum UtilityWindowKind {
     Import,
     Onboarding,
     Intro,
+    PluginInspector,
 }
 
 impl UtilityWindowKind {
