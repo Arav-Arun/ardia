@@ -287,3 +287,42 @@ exec "${realGit}" "$@"
     chmodSync(join(repo, "scripts", "gpui-checks.sh"), 0o755);
   }
 });
+
+function dispatchOf(args, extraEnv = {}) {
+  const ghBefore = existsSync(ghLog) ? readFileSync(ghLog, "utf8").length : 0;
+  const result = spawnSync(runScript, args, { cwd: repo, env: env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", ...extraEnv }), encoding: "utf8", timeout: 60_000 });
+  const dispatch = (existsSync(ghLog) ? readFileSync(ghLog, "utf8").slice(ghBefore) : "").split("\n").find((line) => line.includes("dispatches"));
+  return { result, dispatch };
+}
+
+test("--runner ubuntu goes to CI even with a free slot here, and dispatches the ubuntu runner", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, dispatch } = dispatchOf(["--wait", "1", "--runner", "ubuntu", "--", "bash", "-c", "echo RAN_HERE"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /--runner ubuntu; sending it to CI/);
+  assert.doesNotMatch(result.stdout, /RAN_HERE/, "a Mac slot never runs a Linux command");
+  assert.ok(dispatch, "the Agent check workflow is dispatched");
+  assert.match(dispatch, /inputs\[runner\]=ubuntu /);
+});
+
+test("--runner ubuntu refuses --local, which can't run Linux here", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, dispatch } = dispatchOf(["--local", "--runner", "ubuntu", "--", "echo", "RAN_HERE"]);
+  assert.equal(result.status, 64, result.stderr);
+  assert.match(result.stderr, /--runner ubuntu runs only on CI, so it can't take --local/);
+  assert.doesNotMatch(result.stdout, /RAN_HERE/);
+  assert.equal(dispatch, undefined);
+});
+
+test("--runner ubuntu without a gh sign-in stops with 75 instead of running on this Mac", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, dispatch } = dispatchOf(["--wait", "1", "--runner", "ubuntu", "--", "echo", "RAN_HERE"], { FAKE_GH_SIGNED_IN: "" });
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stderr, /gh isn't signed in here, so CI can't take it/);
+  assert.doesNotMatch(result.stdout, /RAN_HERE/);
+  assert.equal(dispatch, undefined);
+});
+
+test("--runner macos still runs in a free slot here", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, dispatch } = dispatchOf(["--wait", "1", "--runner", "macos", "--", "echo", "RAN_HERE"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /RAN_HERE/);
+  assert.equal(dispatch, undefined);
+});
