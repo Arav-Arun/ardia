@@ -348,6 +348,7 @@ pub struct Bridge {
     pub settings_data: crate::settings_data::SettingsData,
     pub settings_services: crate::settings_services::SettingsServices,
     pub program_control: crate::program_control::ProgramControlBook,
+    pub cli_active_tab: crate::cli_active_tab::SentActive,
     pub control_gate: Arc<crate::control_doorbell::ControlGate>,
     pub prompts: PromptBook,
     pub site: crate::site::SiteBook,
@@ -1356,6 +1357,18 @@ impl AppCoordinator {
         {
             self.note_menu_change();
         }
+        if !progress_only
+            && update.changes.topics.intersects(
+                Topics::WINDOWS
+                    | Topics::TABS
+                    | Topics::SPLITS
+                    | Topics::FOCUS
+                    | Topics::LIVE
+                    | Topics::SETTINGS,
+            )
+        {
+            self.post(|coordinator| coordinator.report_cli_active_tab());
+        }
         if update.changes.topics.intersects(Topics::SETTINGS) {
             self.post(|coordinator| coordinator.sync_control_server());
             self.post(|coordinator| coordinator.note_lifecycle_settings());
@@ -1419,6 +1432,7 @@ impl AppCoordinator {
 
     pub(crate) fn boot_session(&self) {
         self.sync_control_server();
+        self.report_cli_active_tab();
         self.prewarm_automation_rules();
         self.recover_download_moves_at_launch();
         self.reclaim_dropped_crx_at_launch();

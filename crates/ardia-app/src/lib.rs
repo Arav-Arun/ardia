@@ -26,6 +26,7 @@ pub mod capture;
 pub mod cast;
 pub mod child_cpu;
 pub mod cli;
+pub mod cli_active_tab;
 pub mod clock;
 pub mod close_warnings;
 pub mod config_problems;

@@ -242,6 +242,7 @@
     "usage_counts.captures_of_visible_pages": "Times Capture Visible Page copied what the active tab's page showed to the clipboard",
     "usage_counts.captures_saved": "Times the Save button on a Capture toast wrote the copy into the profile's downloads folder",
     "usage_counts.captures_started": "Times Capture\u2026 (shift-command-2) started on a page, counted when the page froze, under the consent of that moment",
+    "usage_counts.cli_active_tab_reports": "Times the app told the engine which tab GET /ardia/active names (the selected tab of the last focused normal window while Program Control is on, or none), sent only when that tab changes",
     "usage_counts.cli_cdp_commands_refused": "DevTools commands, targets and frames the token connection kept from a client because they reach a private window or one of Ardia's own pages",
     "usage_counts.cli_cdp_sessions_closed": "DevTools token connections Ardia closed because the program approval their token was handed out under ended",
     "usage_counts.cli_control_status_reconciled": "Times the app took the engine's control status (on or off, DevTools connection count) by asking for it after the engine's event queue dropped events, because no newer status had arrived",
