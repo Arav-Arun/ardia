@@ -1226,15 +1226,7 @@ impl AppCoordinator {
                 ardia_telemetry::counts::count("handoffs_continued");
                 self.open_url_at(&url, crate::links::Batch::SINGLE);
             }
-            EngineEvent::DockReopen {
-                has_visible_windows,
-            } => {
-                crate::link_activation::reopened();
-                ardia_telemetry::counts::count("dock_reopens");
-                if !has_visible_windows {
-                    self.open_last_window_or_new(crate::last_window::LastWindowSource::Dock);
-                }
-            }
+            EngineEvent::DockReopen => self.effect(ShellEffect::DockReopened),
             EngineEvent::WindowRequested => self.open_relaunch_window(),
             EngineEvent::MenuCommand { command, arg } if command == "terminateRequested" => {
                 self.terminate_requested(arg.as_deref());
