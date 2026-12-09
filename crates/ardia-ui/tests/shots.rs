@@ -318,6 +318,41 @@ mod mac {
         );
     }
 
+    fn film_a_new_tab_opening_above_the_new_tab_row() {
+        for appearance in ["dark", "light"] {
+            let mut tabs: Vec<TabId> = Vec::new();
+            let mut shot = Shot::open(|host, window| tabs = titled_tabs(host, window, 6));
+            shot.act(Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("newTabPosition", "bottom")
+                    .set("appearance", appearance),
+                from_sync: false,
+            });
+            shot.act(Action::ActivateTab {
+                tab: tabs[5].clone(),
+            });
+            let window = shot.window.clone();
+            roll(
+                &mut shot,
+                Film {
+                    name: if appearance == "dark" {
+                        "new-tab-end-dark"
+                    } else {
+                        "new-tab-end-light"
+                    },
+                    lead: None,
+                    act: Action::NewTab {
+                        window,
+                        tab: NewTab::default(),
+                    },
+                    frames: 12,
+                    width: 220,
+                    height: 400,
+                },
+            );
+        }
+    }
+
     fn film_a_group_folding_right_after_a_new_tab() {
         let mut tabs: Vec<TabId> = Vec::new();
         let mut shot = Shot::open(|host, window| tabs = titled_tabs(host, window, 6));
@@ -2128,6 +2163,7 @@ mod mac {
                 "new-tab-insert",
                 film_a_new_tab_opening_next_to_the_current_one,
             ),
+            ("new-tab-end", film_a_new_tab_opening_above_the_new_tab_row),
             (
                 "fold-after-new-tab",
                 film_a_group_folding_right_after_a_new_tab,
