@@ -1619,6 +1619,72 @@ mod mac {
         }
     }
 
+    struct HiddenFieldLook;
+
+    impl HiddenFieldLook {
+        fn wear() -> Self {
+            let doc = serde_json::json!({"layout": {"hide": ["addressField"]}});
+            let mut problems = Vec::new();
+            let look = ardia_theme::theme_look::parse_look(
+                "hidden-field.json",
+                doc.as_object().expect("an object"),
+                &mut problems,
+            );
+            assert!(problems.is_empty(), "{problems:?}");
+            ardia_theme::theme_look::set_thread_look(
+                ardia_theme::theme_look::ThreadLook::from_override(look),
+            );
+            HiddenFieldLook
+        }
+    }
+
+    impl Drop for HiddenFieldLook {
+        fn drop(&mut self) {
+            ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
+        }
+    }
+
+    fn shoot_a_scrolled_arc_sidebar_with_its_field_hidden() {
+        for (name, minimalism) in [
+            ("arc-scrolled-minimalism", true),
+            ("arc-scrolled-theme-hidden-field", false),
+        ] {
+            let _look = (!minimalism).then(HiddenFieldLook::wear);
+            let mut shot = Shot::open(|host, window| {
+                titled_tabs(host, window, 40);
+                let patch = if minimalism {
+                    SettingsPatch::new().set("minimalismMode", true)
+                } else {
+                    SettingsPatch::new().set("addressBar", "sidebar")
+                };
+                host.dispatch(Action::UpdateSettings {
+                    patch,
+                    from_sync: false,
+                });
+            });
+            shot.cx
+                .update_window(shot.handle, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::Scroll(gpui::ScrollEvent {
+                            position: Point {
+                                x: Pixels::from(110.0),
+                                y: Pixels::from(400.0),
+                            },
+                            delta: gpui::ScrollDelta::Pixels(Point {
+                                x: Pixels::from(0.0),
+                                y: Pixels::from(-240.0),
+                            }),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                })
+                .expect("the window is open");
+            shot.settle();
+            shot.film_frame(name, 0, 300, 200);
+        }
+    }
+
     pub fn main() {
         if std::env::var_os("ARDIA_SHOTS").is_none() {
             eprintln!("shots: set ARDIA_SHOTS=<dir> and ARDIA_SHOT_LABEL=<label> to render them");
@@ -1693,6 +1759,10 @@ mod mac {
             (
                 "sidebar-theme-width-reset",
                 shoot_the_sidebar_edge_double_clicked_under_a_theme_width,
+            ),
+            (
+                "arc-scrolled-hidden-field",
+                shoot_a_scrolled_arc_sidebar_with_its_field_hidden,
             ),
         ];
         if let Ok(only) = std::env::var("ARDIA_SHOT_ONLY") {

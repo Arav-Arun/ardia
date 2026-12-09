@@ -110,6 +110,7 @@ mod sidebar_peek_holds;
 mod sidebar_profile_name;
 mod sidebar_rows;
 mod sidebar_scale;
+mod sidebar_scroll_clip;
 mod sidebar_scrolling;
 mod site;
 mod site_engines;
