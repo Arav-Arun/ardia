@@ -555,6 +555,26 @@ fn a_second_run_waits_for_the_lock() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn the_lock_frees_up_while_a_spawned_child_still_holds_a_copy_of_it() {
+    let scratch = Scratch::new("lock-copy");
+    let sealer = FakeDpapi::new();
+    let populated = populate(&scratch.0, &sealer);
+    let copying = CopiesLockFd::new(&sealer, &populated.layout.webui_data);
+    let first = migrate(&populated.layout, &copying, &populated.vault, &Faults::default());
+    assert_eq!(first.outcome, Outcome::MigratedWithSkips);
+    let spawned_child_copy = copying
+        .spawned_child_copy()
+        .expect("the run seals credentials while it holds the lock");
+    assert_eq!(
+        run(&populated.layout, &sealer, &populated.vault).outcome,
+        Outcome::AlreadyMigrated,
+        "the lock frees up when the run ends even while a forked child hasn't exec'd yet"
+    );
+    drop(spawned_child_copy);
+}
+
 #[test]
 fn oversized_documents_are_skipped_not_truncated() {
     let scratch = Scratch::new("large");
