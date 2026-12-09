@@ -242,7 +242,7 @@ test("a known gap that names its symptom excuses only that symptom", () => {
   assert.equal(judgeBlockerSettings({ ...READY_BLOCKER, ready: false, error: "unavailable" }).symptom, "blocker-unavailable");
   assert.equal(judgeBlockerSettings({ ...READY_BLOCKER, enabled: false }).symptom, "blocker-off");
   assert.deepEqual(gapOf("#7450"), { issue: "#7450", symptom: null });
-  assert.deepEqual(gapOf(KNOWN_GAPS.linux["adblock.blocks"]), { issue: "#7376", symptom: "ubo-missing" });
+  assert.deepEqual(gapOf(KNOWN_GAPS.linux["adblock.settings"]), { issue: "#7376", symptom: "blocker-unavailable" });
 });
 
 test("markdown lists every check and says what is enforced", () => {

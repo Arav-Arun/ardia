@@ -27,7 +27,8 @@ Verifies a packaged Linux GPUI Ardia build end to end under Xvfb, or natively on
      - with --wayland, the page on screen: grim finds the smoke page's colour pattern filling its viewport
        (wayland-page.png beside smoke-gpui.md), swaymsg clicks its field through the seat's cursor and the
        page counts exactly one click, wtype types into it through a virtual keyboard and the page sees the
-       text exactly once, a right-click on the sidebar opens its context menu over the page and Escape shows
+       text exactly once, Enter in that field asks for full screen and the page fills the output until Escape brings
+       it back at its size, a right-click on the sidebar opens its context menu over the page and Escape shows
        the page through that area again (wayland-menu.png, wayland-menu-closed.png), with New Tab set to the
        command bar Ctrl+T over the page shows the bar over it and Escape shows the whole page again
        (wayland-command-bar.png, wayland-command-bar-closed.png), a flat theme set through
@@ -431,6 +432,11 @@ const report = (params) => fetch("/event?" + new URLSearchParams({ ...params, se
 document.addEventListener("click", () => report({ type: "click", count: String(++clicks) }));
 field.addEventListener("focus", () => report({ type: "focus" }));
 field.addEventListener("input", () => report({ type: "input", value: field.value }));
+field.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  document.documentElement.requestFullscreen().catch((error) => report({ type: "fullscreen", on: "refused", reason: error.name }));
+});
+document.addEventListener("fullscreenchange", () => report({ type: "fullscreen", on: String(Boolean(document.fullscreenElement)) }));
 let loaded = false;
 const reportLayout = () => report({ type: "ready", width: String(innerWidth), height: String(innerHeight), scale: String(devicePixelRatio) });
 addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -982,6 +988,16 @@ export function texture({ width, pixels }, box) {
 }
 
 export const ESCAPE_KEYS = ["-s", "1000", "-k", "Escape"];
+export const FULL_SCREEN_KEYS = ["-s", "1000", "-k", "Return"];
+
+export function fillsOutput(viewport, output) {
+  if (!viewport || !output) return false;
+  return Math.round(viewport.width * viewport.scale) === output.width && Math.round(viewport.height * viewport.scale) === output.height;
+}
+
+export function sameViewport(a, b) {
+  return Boolean(a && b) && a.width === b.width && a.height === b.height;
+}
 
 export function libwaylandPaths(maps) {
   const paths = new Set();
@@ -1122,6 +1138,28 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     const settledClicks = server.events("click").length;
     if (settledClicks !== 1) throw new Error(`pointer: one swaymsg click at (${x},${y}) reached the page ${settledClicks} times by the end of the keyboard stage`);
     results.push(`PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled`);
+
+    const windowed = latestViewport(server.events("ready"));
+    const fullScreen = () => server.events("fullscreen").at(-1);
+    await runTool(tools.wtype ?? "wtype", FULL_SCREEN_KEYS, env, "wtype");
+    await waitUntil(() => fullScreen(), tools.stageTimeoutMs ?? 10_000, "the page's requestFullscreen() after Enter in its field to settle", exited).catch((error) => {
+      throw new Error(`full screen: ${error.message}: no fullscreenchange and no refusal, so the hosted page never took Chromium's full screen`);
+    });
+    if (fullScreen().on === "false") throw new Error(`full screen: Enter in the page's field called requestFullscreen(), and the page left full screen at once`);
+    if (fullScreen().on !== "true") throw new Error(`full screen: Enter in the page's field called requestFullscreen(), which was refused (${fullScreen().reason ?? fullScreen().on})`);
+    const output = sway.output;
+    await waitUntil(() => fullScreen().on === "true" && fillsOutput(latestViewport(server.events("ready")), output), tools.stageTimeoutMs ?? 10_000, `the full-screen page to fill the ${output.width}x${output.height} output`, exited).catch((error) => {
+      const now = latestViewport(server.events("ready"));
+      throw new Error(`full screen: ${error.message}: the page is ${fullScreen().on === "true" ? "in" : "out of"} full screen and its viewport is ${now ? `${now.width}x${now.height}` : "unknown"}`);
+    });
+    if (fullScreen().on !== "true") throw new Error(`full screen: the page left full screen before Escape`);
+    results.push(`PASS  full screen: Enter in the page's field called requestFullscreen(), the page went full screen and fills the ${output.width}x${output.height} output`);
+    await runTool(tools.wtype ?? "wtype", ESCAPE_KEYS, env, "wtype");
+    await waitUntil(() => fullScreen().on === "false" && sameViewport(latestViewport(server.events("ready")), windowed), tools.stageTimeoutMs ?? 10_000, `Escape to leave full screen with the page back at its ${windowed.width}x${windowed.height} viewport`, exited).catch((error) => {
+      const now = latestViewport(server.events("ready"));
+      throw new Error(`full screen: ${error.message}: the page is ${fullScreen().on === "false" ? "out of" : "still in"} full screen at ${now ? `${now.width}x${now.height}` : "an unknown size"}`);
+    });
+    results.push(`PASS  full screen: Escape left full screen and the page is back at its ${windowed.width}x${windowed.height} viewport`);
 
     const { cursor, box } = menuBoxOverPage(page, viewport.scale);
     const capture = async (name) => {
