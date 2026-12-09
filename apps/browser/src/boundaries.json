@@ -374,6 +374,16 @@
       ]
     },
     {
+      "id": "gpui-media:volume",
+      "source": "page",
+      "guard": "crates/ardia-ui/src/media/session.rs: the volume a page reports with its now playing state (page_script.js and the WebKit world script read the playing element's volume, 0 when the page muted it) is kept only when it is a finite number from 0 to 1 (volume_level); anything else leaves the sidebar slider at full and sends nothing back. The slider sends the page only a finite 0 to 1 level, which both page scripts check again before setting the element's volume, and dragging to 0 mutes the tab instead of sending 0",
+      "detected": false,
+      "checks": [
+        "crates/ardia-ui/src/media/session.rs#fn a_page_volume_is_kept_only_as_a_finite_level_from_zero_to_one",
+        "crates/ardia-ui/src/media/session.rs#fn the_volume_slider_mutes_at_zero_and_keeps_the_level_to_come_back_to"
+      ]
+    },
+    {
       "id": "gpui-page-script-listener:fullscreenerror",
       "source": "page",
       "guard": "crates/ardia-engine/src/page_script.js: trusted events only; sends one boolean, read through Document.prototype.hasFocus saved before page code runs",
