@@ -1010,6 +1010,71 @@ mod mac {
         shot
     }
 
+    fn shoot_the_save_passwords_note_in_settings() {
+        use ardia_ui::settings::data::SettingsQuery;
+        use ardia_ui::settings::rows::Pane;
+        for appearance in ["light", "dark"] {
+            let platform = gpui_platform::current_platform(true);
+            let mut cx = HeadlessAppContext::with_platform(
+                platform.text_system(),
+                Arc::new(()),
+                gpui_platform::current_headless_renderer,
+            );
+            cx.update(bind_global_keybindings);
+            let host = MockUiHost::fresh();
+            host.open_window(WindowKind::Main, Some("https://example.com/docs/start"))
+                .expect("a window");
+            host.dispatch(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("appearance", appearance),
+                from_sync: false,
+            });
+            let profile = ardia_state::ProfileId::from(
+                host.store().snapshot().settings.default_profile_id.clone(),
+            );
+            host.set_profile_flags(
+                profile.clone(),
+                ardia_ui::ProfileFlags {
+                    passwords_offered: false,
+                    ..ardia_ui::ProfileFlags::default()
+                },
+            );
+            host.set_settings_value(
+                SettingsQuery::Extensions(profile),
+                serde_json::json!({"extensions": [{"id": "icloud", "name": "iCloud Passwords",
+                    "enabled": true, "permissions": [
+                        "Communicate with cooperating native applications",
+                        ardia_state::extension_rules::PRIVACY_WARNING],
+                    "apis": ["nativeMessaging", "privacy"]}]}),
+            );
+            let shared: Arc<dyn UiHost> = host.clone();
+            let handle = cx
+                .update(|cx| {
+                    ardia_ui::settings::request_pane(Pane::Profiles, cx);
+                    ardia_ui::open_settings_window(shared, cx)
+                })
+                .expect("settings open");
+            let mut shot = Shot {
+                cx,
+                host,
+                window: WindowId::new("settings"),
+                handle,
+            };
+            shot.settle();
+            shot.cx
+                .update_window(shot.handle, |root, _, cx| {
+                    let view = root
+                        .downcast::<ardia_ui::settings::SettingsWindowView>()
+                        .expect("the settings view");
+                    view.update(cx, |view, cx| {
+                        view.reveal("profiles.offerToSavePasswords", cx)
+                    });
+                })
+                .expect("the window is open");
+            shot.settle();
+            shot.save(&format!("settings-save-passwords-{appearance}"), 0, 2000);
+        }
+    }
+
     fn shoot_settings_in_each_language() {
         use ardia_ui::settings::rows::Pane;
         for (language, query) in [("en", "downloads"), ("zh-Hans", "下载")] {
@@ -1817,6 +1882,10 @@ mod mac {
             (
                 "settings-auto-hide",
                 shoot_the_auto_hide_tabs_row_in_settings,
+            ),
+            (
+                "settings-save-passwords",
+                shoot_the_save_passwords_note_in_settings,
             ),
             (
                 "settings-theme-hex",

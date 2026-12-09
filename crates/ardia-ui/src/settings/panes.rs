@@ -525,6 +525,7 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
         "profiles.offerToSavePasswords" => {
             let profile = selected_profile(view).unwrap_or_else(|| default_profile(view));
             crate::settings::extras::handed_over(view, &profile)
+                .or_else(|| crate::settings::extras::passwords_kept_off_note(view, &profile))
         }
         "tabs.newTabPosition"
             if ardia_state::strip_mode::new_tabs_beside_by_genius(
