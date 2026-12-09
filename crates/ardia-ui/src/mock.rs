@@ -222,6 +222,7 @@ pub enum HostCall {
         action: crate::media::session::MediaAction,
     },
     DismissPlayer(TabId),
+    ChooseSidebarPlayer(TabId),
     AnswerDisplay {
         tab: TabId,
         source: Option<String>,
@@ -354,6 +355,7 @@ struct Recorded {
     sync: SyncStatus,
     browsers: Option<Vec<crate::host_data::ImportBrowser>>,
     favicons: HashMap<String, Arc<Image>>,
+    artworks: HashMap<String, Arc<Image>>,
     page_favicons: HashMap<String, Arc<Image>>,
     inkers: HashMap<String, crate::primitives::favicon::FaviconInker>,
     backdrop: Option<Arc<gpui::RenderImage>>,
@@ -1120,6 +1122,10 @@ impl MockUiHost {
         self.recorded.lock().favicons.insert(url.to_owned(), image);
     }
 
+    pub fn set_media_artwork(&self, url: &str, image: Arc<Image>) {
+        self.recorded.lock().artworks.insert(url.to_owned(), image);
+    }
+
     pub fn set_page_favicon(&self, page: &str, image: Arc<Image>) {
         self.recorded
             .lock()
@@ -1573,6 +1579,21 @@ impl UiHost for MockUiHost {
         self.media
             .lock()
             .sidebar_player_tab(&state, window_id, profile_id)
+    }
+
+    fn sidebar_player_tabs(&self, window_id: &WindowId, profile_id: &ProfileId) -> Vec<TabId> {
+        let state = self.store.snapshot();
+        self.media
+            .lock()
+            .sidebar_player_tabs(&state, window_id, profile_id)
+    }
+
+    fn choose_sidebar_player(&self, window_id: &WindowId, profile_id: &ProfileId, tab: TabId) {
+        let state = self.store.snapshot();
+        self.media
+            .lock()
+            .choose_sidebar_player(&state, window_id, profile_id, &tab);
+        self.record(HostCall::ChooseSidebarPlayer(tab));
     }
 
     fn dispatch(&self, action: Action) {
@@ -2302,6 +2323,10 @@ impl UiHost for MockUiHost {
 
     fn favicon_image(&self, _profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
         self.recorded.lock().favicons.get(url).cloned()
+    }
+
+    fn media_artwork(&self, _profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
+        self.recorded.lock().artworks.get(url).cloned()
     }
 
     fn pinned_backdrop(

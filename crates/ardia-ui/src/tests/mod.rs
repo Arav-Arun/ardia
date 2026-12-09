@@ -44,6 +44,7 @@ mod list_perf;
 mod little_ardia_counts;
 mod load_and_drag_counts;
 mod media;
+mod media_sessions;
 mod menus;
 mod minimal_new_tab;
 mod motion_check;

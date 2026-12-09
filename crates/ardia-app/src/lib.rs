@@ -109,6 +109,7 @@ pub mod main_thread;
 pub mod maps;
 pub mod meadow;
 pub mod media;
+pub mod media_artwork;
 pub mod menu_bridge;
 pub mod menu_marks;
 pub mod menu_swatch;
