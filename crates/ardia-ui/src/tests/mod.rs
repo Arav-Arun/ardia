@@ -87,6 +87,7 @@ mod profile_wheel;
 mod reduced_motion;
 mod report_sheet;
 mod selected_glow;
+mod settings_card_press;
 mod settings_destinations;
 mod settings_engines;
 mod settings_extensions;
