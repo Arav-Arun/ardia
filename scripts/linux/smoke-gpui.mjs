@@ -331,6 +331,8 @@ export function checkLayout(layout, { requireUbo = false } = {}) {
   };
 }
 
+const controlError = (message, code) => Object.assign(new Error(message), { code });
+
 class UnixControlClient {
   constructor(socket) {
     this.socket = socket;
@@ -354,7 +356,7 @@ class UnixControlClient {
       this.waiters.clear();
     };
     socket.on("error", (error) => this.finishAll(error));
-    socket.on("close", () => this.finishAll(new Error("control socket closed before replying")));
+    socket.on("close", () => this.finishAll(controlError("control socket closed before replying", "closed")));
   }
 
   onLine(line) {
@@ -373,18 +375,18 @@ class UnixControlClient {
     if (!waiter) return;
     this.waiters.delete(reply.id);
     if (reply.error) {
-      waiter.reject(new Error(`control method ${waiter.method} failed: ${reply.error.code} - ${reply.error.message}`));
+      waiter.reject(controlError(`control method ${waiter.method} failed: ${reply.error.code} - ${reply.error.message}`, reply.error.code));
     } else {
       waiter.resolve(reply.result);
     }
   }
 
   request(id, method, params, timeoutMs = 20_000) {
-    if (this.closed) return Promise.reject(new Error(`control socket already closed before ${method}`));
+    if (this.closed) return Promise.reject(controlError(`control socket already closed before ${method}`, "closed"));
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         this.waiters.delete(id);
-        rejectPromise(new Error(`control socket timed out waiting for reply to ${method}`));
+        rejectPromise(controlError(`control socket timed out waiting for reply to ${method}`, "timeout"));
       }, timeoutMs);
       this.waiters.set(id, {
         method,
@@ -402,6 +404,7 @@ class UnixControlClient {
   }
 
   close() {
+    this.closed = true;
     this.socket.destroy();
   }
 }
