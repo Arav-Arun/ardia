@@ -1040,6 +1040,45 @@ mod tests {
     }
 
     #[test]
+    fn rows_opened_together_are_revealed_above_the_highest_row_sliding_under_them() {
+        let window = "reveal-under";
+        PASSES.with(|passes| passes.borrow_mut().insert(window.to_owned(), 3));
+        let place = |top: f32, left: f32, slide_from: f32| RowPlace {
+            pass: 3,
+            top,
+            left,
+            width: 200.0,
+            slide_from,
+            since: (slide_from != 0.0).then(motion_clock::now),
+            ..RowPlace::default()
+        };
+        PLACES.with(|places| {
+            let mut places = places.borrow_mut();
+            places.insert(
+                (window.to_owned(), TabId::from("second")),
+                place(34.0, 0.0, 0.0),
+            );
+            places.insert((window.to_owned(), tail()), place(68.0, 0.0, -68.0));
+            places.insert(
+                (window.to_owned(), TabId::from("aside")),
+                place(34.0, 300.0, -200.0),
+            );
+        });
+        let first = push_above(window, 0.0, 200.0, 30.0);
+        let second = push_above(window, 0.0, 200.0, 64.0);
+        let last = push_above(window, 0.0, 200.0, 98.0);
+        PLACES.with(|places| places.borrow_mut().retain(|(w, _), _| w != window));
+        PASSES.with(|passes| passes.borrow_mut().remove(window));
+        assert!((first + 34.0).abs() < 0.5, "{first}");
+        assert!((second + 68.0).abs() < 0.5, "{second}");
+        assert_eq!(last, 0.0);
+    }
+
+    fn tail() -> TabId {
+        TabId::from(crate::sidebar::tab_row::NEW_TAB_ROW_KEY)
+    }
+
+    #[test]
     fn the_slide_eases_to_rest_in_140_ms() {
         assert_eq!(slide_progress(Duration::ZERO), 0.0);
         assert!((slide_progress(Duration::from_millis(140)) - 1.0).abs() < 1e-4);
