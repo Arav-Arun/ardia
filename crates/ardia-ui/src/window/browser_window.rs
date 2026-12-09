@@ -155,6 +155,7 @@ pub struct BrowserWindowView {
     glow_end_task: Option<(Instant, Task<()>)>,
     page_focus: Option<PageFocusWait>,
     commit_refocus_after_menu: Vec<TabId>,
+    commit_refocus_in_flight: Vec<TabId>,
     menu_overlay_active: bool,
     extension_home_shown: Option<TabId>,
     clicked_page: Option<(TabId, String)>,
@@ -552,6 +553,7 @@ impl BrowserWindowView {
             glow_end_task: None,
             page_focus: None,
             commit_refocus_after_menu: Vec::new(),
+            commit_refocus_in_flight: Vec::new(),
             menu_overlay_active: false,
             extension_home_shown: None,
             clicked_page: None,
@@ -1223,7 +1225,12 @@ impl BrowserWindowView {
             return;
         }
         self.removed = true;
+        ardia_telemetry::counts::add(
+            "page_focus_after_commit_left_to_chrome",
+            (self.commit_refocus_after_menu.len() + self.commit_refocus_in_flight.len()) as u64,
+        );
         self.commit_refocus_after_menu.clear();
+        self.commit_refocus_in_flight.clear();
         self.menu_overlay_active = false;
         crate::window::forget::forget_window(&self.window_id, cx);
         crate::window::viewports::forget(self.gpui_window);
@@ -3589,8 +3596,10 @@ impl BrowserWindowView {
             || self.host.native_menu_open()
     }
 
-    fn defer_commit_refocus_for_menu(&mut self, tab: TabId) {
-        if !self.removed && !self.commit_refocus_after_menu.contains(&tab) {
+    fn defer_commit_refocus_or_leave_to_chrome(&mut self, tab: TabId) {
+        if self.removed || !self.menu_blocks_commit_focus() {
+            ardia_telemetry::counts::count("page_focus_after_commit_left_to_chrome");
+        } else if !self.commit_refocus_after_menu.contains(&tab) {
             self.commit_refocus_after_menu.push(tab);
         }
     }
@@ -3598,10 +3607,8 @@ impl BrowserWindowView {
     fn schedule_commit_refocus(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.page_keeps_keys_after_commit(&tab, window, cx) {
             self.focus_committed_page(tab, window, cx);
-        } else if self.menu_blocks_commit_focus() {
-            self.defer_commit_refocus_for_menu(tab);
         } else {
-            ardia_telemetry::counts::count("page_focus_after_commit_left_to_chrome");
+            self.defer_commit_refocus_or_leave_to_chrome(tab);
         }
     }
 
@@ -3624,22 +3631,27 @@ impl BrowserWindowView {
         }
     }
 
-    fn focus_committed_page(&self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_commit_refocus_in_flight(&mut self, tab: &TabId) -> bool {
+        let Some(index) = self.commit_refocus_in_flight.iter().position(|t| t == tab) else {
+            return false;
+        };
+        self.commit_refocus_in_flight.swap_remove(index);
+        true
+    }
+
+    fn focus_committed_page(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_refocus_in_flight.push(tab.clone());
         let view = cx.weak_entity();
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, cx| {
                 let host = view
                     .update(cx, |this, cx| {
-                        if this.page_keeps_keys_after_commit(&tab, window, cx) {
+                        if !this.take_commit_refocus_in_flight(&tab) {
+                            None
+                        } else if this.page_keeps_keys_after_commit(&tab, window, cx) {
                             Some(Arc::clone(&this.host))
                         } else {
-                            if this.menu_blocks_commit_focus() {
-                                this.defer_commit_refocus_for_menu(tab.clone());
-                            } else {
-                                ardia_telemetry::counts::count(
-                                    "page_focus_after_commit_left_to_chrome",
-                                );
-                            }
+                            this.defer_commit_refocus_or_leave_to_chrome(tab.clone());
                             None
                         }
                     })
