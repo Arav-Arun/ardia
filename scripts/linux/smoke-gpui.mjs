@@ -10,6 +10,8 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
+import { failed as failedFeatures, freePort, markdown as featuresMarkdown, runFeatureChecks } from "../verify-packaged-features.mjs";
+
 const USAGE = `usage: node scripts/linux/smoke-gpui.mjs (--app DIR | --package FILE) --out DIR [options]
 
 Verifies a packaged Linux GPUI Ardia build end to end under Xvfb, or natively on a headless sway with --wayland:
@@ -25,11 +27,16 @@ Verifies a packaged Linux GPUI Ardia build end to end under Xvfb, or natively on
      - with --wayland, the page on screen: grim finds the smoke page's colour pattern filling its viewport
        (wayland-page.png beside smoke-gpui.md), swaymsg clicks its field through the seat's cursor and the
        page counts exactly one click, wtype types into it through a virtual keyboard and the page sees the
-       text exactly once, a right-click on the sidebar opens its context menu over the page and Escape shows
+       text exactly once, Enter in that field asks for full screen and the page fills the output until Escape brings
+       it back at its size, a right-click on the sidebar opens its context menu over the page and Escape shows
        the page through that area again (wayland-menu.png, wayland-menu-closed.png), with New Tab set to the
        command bar Ctrl+T over the page shows the bar over it and Escape shows the whole page again
-       (wayland-command-bar.png, wayland-command-bar-closed.png), and the browser process maps
-       only the packaged lib/ardia/libwayland-client.so.0
+       (wayland-command-bar.png, wayland-command-bar-closed.png), a flat theme set through
+       profiles.setLook textures the sidebar at grain 1 and leaves it smooth at grain 0 (wayland-sidebar-flat.png,
+       wayland-sidebar-grain.png), and the browser process maps only the packaged lib/ardia/libwayland-client.so.0
+     - the packaged features (scripts/verify-packaged-features.mjs, in this same launch): content blocking answers
+       Settings, uBlock Origin blocks an ad request, Settings › Updates is set up, Settings copy names no other
+       platform, extensions are listed and chrome://extensions renders (features/features.md beside smoke-gpui.md)
      - quit (quitting=true, clean exit code 0)
   4. Checks scratch-data/logs/launch.log for app start failures.
   When Ardia dies from a signal before opening its socket, it runs once more under gdb
@@ -58,6 +65,8 @@ Options:
                          _NET_WM_CM_S<default screen> or start xcompmgr and wait for it, so Chromium sees a
                          compositing desktop as on GNOME, KDE and XWayland and hosted pages take the frame-hint path;
                          the launch fails if no compositor comes up or the one it started goes away
+  --no-features          skip the packaged feature checks (scripts/verify-packaged-features.mjs)
+  --features-known ID    report feature check ID as a known gap on top of its KNOWN_GAPS (repeatable)
   -h, --help             show this help`;
 
 export const SOCKET_NAME = "ArdiaControl.sock";
@@ -81,6 +90,8 @@ export function parseArgs(argv) {
     compositor: false,
     allowUnpainted: false,
     allowChromeInputGap: false,
+    features: true,
+    featuresKnown: [],
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -107,6 +118,8 @@ export function parseArgs(argv) {
     else if (flag === "--compositor") options.compositor = true;
     else if (flag === "--allow-unpainted") options.allowUnpainted = true;
     else if (flag === "--allow-chrome-input-gap") options.allowChromeInputGap = true;
+    else if (flag === "--no-features") options.features = false;
+    else if (flag === "--features-known") options.featuresKnown.push(value());
     else if (flag === "-h" || flag === "--help") options.help = true;
     else throw new Error(`unknown argument ${flag}`);
   }
@@ -307,7 +320,6 @@ export function checkLayout(layout, { requireUbo = false } = {}) {
     chrome,
     appLib,
     hasUbo: existsSync(uboManifest),
-    hasPluginHost: existsSync(join(layout.runtime, "ardia-plugin-host")),
     handsOff,
   };
 }
@@ -420,6 +432,11 @@ const report = (params) => fetch("/event?" + new URLSearchParams({ ...params, se
 document.addEventListener("click", () => report({ type: "click", count: String(++clicks) }));
 field.addEventListener("focus", () => report({ type: "focus" }));
 field.addEventListener("input", () => report({ type: "input", value: field.value }));
+field.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  document.documentElement.requestFullscreen().catch((error) => report({ type: "fullscreen", on: "refused", reason: error.name }));
+});
+document.addEventListener("fullscreenchange", () => report({ type: "fullscreen", on: String(Boolean(document.fullscreenElement)) }));
 let loaded = false;
 const reportLayout = () => report({ type: "ready", width: String(innerWidth), height: String(innerHeight), scale: String(devicePixelRatio) });
 addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -495,7 +512,7 @@ export function backtraceCommand({ debuggerPath, launcher, args, xvfb, composito
 export const XVFB_ARGS = ["-a", "-s", "-screen 0 1280x1024x24"];
 export const SHARED_WAYLAND_LIBRARY = "libwayland-client.so.0";
 
-export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false, compositor = false }, launcher, baseEnv) {
+export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false, compositor = false, remoteDebuggingPort = null }, launcher, baseEnv) {
   const env = { ...baseEnv };
   const ardiaArgs = ["--no-onboarding"];
   delete env.WAYLAND_SOCKET;
@@ -513,7 +530,8 @@ export function displayLaunch({ xvfb = true, wayland = null, noSandbox = false, 
   if (noSandbox) ardiaArgs.push("--no-sandbox");
   const underXvfb = xvfb && !wayland;
   const composited = compositor && !wayland;
-  const [command, args] = wayland ? [launcher, ardiaArgs] : launchCommand({ launcher, args: ardiaArgs, xvfb: underXvfb, compositor: composited });
+  const firstArgs = remoteDebuggingPort ? [...ardiaArgs, `--remote-debugging-port=${remoteDebuggingPort}`] : ardiaArgs;
+  const [command, args] = wayland ? [launcher, firstArgs] : launchCommand({ launcher, args: firstArgs, xvfb: underXvfb, compositor: composited });
   return { command, args, ardiaArgs, env, xvfb: underXvfb, compositor: composited };
 }
 
@@ -939,7 +957,47 @@ export function coveredPagePixels({ width, pixels }, page, colours = [PAGE_COLOR
 }
 
 export const COMMAND_BAR_MIN_POINTS = 20_000;
+
+export const GRAIN_MIN_TEXTURE = 2;
+
+export function grainLook(grain) {
+  const color = { a: 1, r: 0.62, g: 0.66, b: 0.74 };
+  return {
+    angle: 90, grain, intensity: 1, mode: "light", texture: "grain", translucency: 0,
+    stops: [{ color, x: 0.1, y: 0.5 }, { color, x: 0.9, y: 0.5 }],
+  };
+}
+
+export function sidebarGrainBox(page, scale) {
+  const unit = (points) => Math.round(points * scale);
+  const x = unit(12);
+  return { x, y: page.y + Math.round(page.height * 0.5), width: Math.max(1, page.x - unit(12) - x), height: Math.round(page.height * 0.3) };
+}
+
+export function texture({ width, pixels }, box) {
+  let change = 0;
+  let pairs = 0;
+  for (let y = box.y; y < box.y + box.height; y += 1) {
+    for (let x = box.x; x + 1 < box.x + box.width; x += 1) {
+      const at = (y * width + x) * 3;
+      for (let channel = 0; channel < 3; channel += 1) change += Math.abs(pixels[at + channel] - pixels[at + 3 + channel]);
+      pairs += 3;
+    }
+  }
+  return pairs ? change / pairs : 0;
+}
+
 export const ESCAPE_KEYS = ["-s", "1000", "-k", "Escape"];
+export const FULL_SCREEN_KEYS = ["-s", "1000", "-k", "Return"];
+
+export function fillsOutput(viewport, output) {
+  if (!viewport || !output) return false;
+  return Math.round(viewport.width * viewport.scale) === output.width && Math.round(viewport.height * viewport.scale) === output.height;
+}
+
+export function sameViewport(a, b) {
+  return Boolean(a && b) && a.width === b.width && a.height === b.height;
+}
 
 export function libwaylandPaths(maps) {
   const paths = new Set();
@@ -1029,7 +1087,7 @@ export function latestViewport(reports) {
   return null;
 }
 
-export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, exited, results, setSettings = async () => {}, tools = {} }) {
+export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, exited, results, setSettings = async () => {}, setLook = async () => {}, tools = {} }) {
   const env = clientEnv(sway);
   const swaymsg = (...args) => runTool(tools.swaymsg ?? "swaymsg", ["-s", sway.ipc, ...args], env, "swaymsg");
   await waitUntil(() => latestViewport(server.events("ready")), 20_000, "the smoke page to report a valid layout", exited);
@@ -1080,6 +1138,28 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     const settledClicks = server.events("click").length;
     if (settledClicks !== 1) throw new Error(`pointer: one swaymsg click at (${x},${y}) reached the page ${settledClicks} times by the end of the keyboard stage`);
     results.push(`PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled`);
+
+    const windowed = latestViewport(server.events("ready"));
+    const fullScreen = () => server.events("fullscreen").at(-1);
+    await runTool(tools.wtype ?? "wtype", FULL_SCREEN_KEYS, env, "wtype");
+    await waitUntil(() => fullScreen(), tools.stageTimeoutMs ?? 10_000, "the page's requestFullscreen() after Enter in its field to settle", exited).catch((error) => {
+      throw new Error(`full screen: ${error.message}: no fullscreenchange and no refusal, so the hosted page never took Chromium's full screen`);
+    });
+    if (fullScreen().on === "false") throw new Error(`full screen: Enter in the page's field called requestFullscreen(), and the page left full screen at once`);
+    if (fullScreen().on !== "true") throw new Error(`full screen: Enter in the page's field called requestFullscreen(), which was refused (${fullScreen().reason ?? fullScreen().on})`);
+    const output = sway.output;
+    await waitUntil(() => fullScreen().on === "true" && fillsOutput(latestViewport(server.events("ready")), output), tools.stageTimeoutMs ?? 10_000, `the full-screen page to fill the ${output.width}x${output.height} output`, exited).catch((error) => {
+      const now = latestViewport(server.events("ready"));
+      throw new Error(`full screen: ${error.message}: the page is ${fullScreen().on === "true" ? "in" : "out of"} full screen and its viewport is ${now ? `${now.width}x${now.height}` : "unknown"}`);
+    });
+    if (fullScreen().on !== "true") throw new Error(`full screen: the page left full screen before Escape`);
+    results.push(`PASS  full screen: Enter in the page's field called requestFullscreen(), the page went full screen and fills the ${output.width}x${output.height} output`);
+    await runTool(tools.wtype ?? "wtype", ESCAPE_KEYS, env, "wtype");
+    await waitUntil(() => fullScreen().on === "false" && sameViewport(latestViewport(server.events("ready")), windowed), tools.stageTimeoutMs ?? 10_000, `Escape to leave full screen with the page back at its ${windowed.width}x${windowed.height} viewport`, exited).catch((error) => {
+      const now = latestViewport(server.events("ready"));
+      throw new Error(`full screen: ${error.message}: the page is ${fullScreen().on === "false" ? "out of" : "still in"} full screen at ${now ? `${now.width}x${now.height}` : "an unknown size"}`);
+    });
+    results.push(`PASS  full screen: Escape left full screen and the page is back at its ${windowed.width}x${windowed.height} viewport`);
 
     const { cursor, box } = menuBoxOverPage(page, viewport.scale);
     const capture = async (name) => {
@@ -1141,6 +1221,24 @@ export async function verifyWaylandPage({ sway, server, outRoot, runtime, pids, 
     if (leftCovered > page.width * page.height * 0.02) throw new Error(`command bar: after Escape ${leftCovered} of the page's pixels are still covered (wayland-command-bar-closed.png)`);
     results.push(`PASS  command bar: Escape closed it and the page shows whole again (wayland-command-bar-closed.png)`);
     if (server.events("input").length !== inputsBeforeBar) throw new Error(`command bar: Ctrl+T and Escape reached the page's field`);
+
+    const grainBox = sidebarGrainBox(page, viewport.scale);
+    const settle = async (name, done) => {
+      const deadline = Date.now() + (tools.stageTimeoutMs ?? 5_000);
+      for (;;) {
+        const measured = texture(await capture(name), grainBox);
+        if (done(measured) || Date.now() >= deadline) return measured;
+        await waitTick(200);
+      }
+    };
+    await setLook(grainLook(1));
+    const grainy = await settle("wayland-sidebar-grain.png", (measured) => measured >= GRAIN_MIN_TEXTURE);
+    await setLook(grainLook(0));
+    const flat = await settle("wayland-sidebar-flat.png", (measured) => measured < GRAIN_MIN_TEXTURE);
+    const where = `the ${grainBox.width}x${grainBox.height} sidebar box at (${grainBox.x},${grainBox.y})`;
+    if (flat >= GRAIN_MIN_TEXTURE) throw new Error(`grain: a theme with grain 0 left ${where} at ${flat.toFixed(2)} levels between neighbouring pixels, not under the ${GRAIN_MIN_TEXTURE} of a smooth fill (wayland-sidebar-flat.png)`);
+    if (grainy - flat < GRAIN_MIN_TEXTURE) throw new Error(`grain: a theme with grain 1 left ${where} at ${grainy.toFixed(2)} levels between neighbouring pixels, against ${flat.toFixed(2)} at grain 0, under the ${GRAIN_MIN_TEXTURE} more the grain draws (wayland-sidebar-flat.png, wayland-sidebar-grain.png)`);
+    results.push(`PASS  grain: a theme with grain 1 textures ${where} at ${grainy.toFixed(2)} levels between neighbouring pixels, against ${flat.toFixed(2)} at grain 0 (wayland-sidebar-flat.png, wayland-sidebar-grain.png)`);
   } finally {
     pointer.close();
   }
@@ -1632,7 +1730,7 @@ export async function runSmoke(options) {
       layout = resolveAppLayout(options.app);
     }
     const info = checkLayout(layout, { requireUbo: options.requireUbo });
-    results.push(`PASS  layout verified (${layout.format}, libardia_app.so present, ubo=${info.hasUbo}, plugin_host=${info.hasPluginHost})`);
+    results.push(`PASS  layout verified (${layout.format}, libardia_app.so present, ubo=${info.hasUbo})`);
 
     if (options.layoutOnly) {
       return { ok: true, results };
@@ -1656,9 +1754,10 @@ export async function runSmoke(options) {
     seedSession(dataDir);
     server = await startSmokeServer();
 
+    const cdpPort = options.features ? await freePort() : null;
     const baseEnv = { ...process.env, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, RUST_LOG: "info", [RUN_MARKER]: randomUUID() };
     const { command, args, ardiaArgs, env, xvfb, compositor } = displayLaunch(
-      { xvfb: options.xvfb, wayland: sway, noSandbox: options.noSandbox, compositor: options.compositor },
+      { xvfb: options.xvfb, wayland: sway, noSandbox: options.noSandbox, compositor: options.compositor, remoteDebuggingPort: cdpPort },
       layout.launcher,
       baseEnv,
     );
@@ -1773,7 +1872,12 @@ export async function runSmoke(options) {
         reqId += 1;
         return set;
       };
-      await verifyWaylandPage({ sway, server, outRoot, runtime: layout.runtime, pids: () => (family ? family.pids() : []), exited: () => exitInfo, results, setSettings, tools });
+      const setLook = async (theme) => {
+        const set = await client.request(reqId, "profiles.setLook", { profile: "default", theme });
+        reqId += 1;
+        return set;
+      };
+      await verifyWaylandPage({ sway, server, outRoot, runtime: layout.runtime, pids: () => (family ? family.pids() : []), exited: () => exitInfo, results, setSettings, setLook, tools });
     } else {
       const display = options.xvfb
         ? xDisplayOf(markedEnvirons(env[RUN_MARKER]), process.env)
@@ -1781,6 +1885,29 @@ export async function runSmoke(options) {
       const paint = await waitForPaint(display, options.sampleScreen ?? sampleScreenWithX11, Date.now() + (options.paintSeconds ?? 30) * 1000);
       if (exitInfo) throw new Error(`Ardia exited early (code=${exitInfo.code}, signal=${exitInfo.signal}) while the smoke checked its page painted`);
       results.push(paintVerdict(paint, options.allowUnpainted));
+    }
+
+    if (options.features) {
+      let featureId = 10_000;
+      const control = {
+        call: (method, params = {}, timeoutMs = 20_000) => {
+          featureId += 1;
+          return client.request(featureId, method, params, timeoutMs);
+        },
+      };
+      const report = await runFeatureChecks({
+        control,
+        cdpPort,
+        platform: "linux",
+        out: join(outRoot, "features"),
+        app: layout.root,
+        expectedVersion: options.expectedVersion,
+        known: options.featuresKnown,
+      });
+      for (const result of report.results) results.push(`${result.status.padEnd(5)} feature ${result.id}: ${result.detail}`);
+      if (exitInfo || !report.ok) process.stderr.write(featuresMarkdown(report));
+      if (exitInfo) throw new Error(`Ardia exited early (code=${exitInfo.code}, signal=${exitInfo.signal}) during the packaged feature checks`);
+      if (!report.ok) throw new Error(`packaged feature checks failed: ${failedFeatures(report.results).map((result) => result.id).join(", ")} (features/features.md)`);
     }
 
     if (info.handsOff && basename(info.chrome) === PACKAGED_BROWSER) {

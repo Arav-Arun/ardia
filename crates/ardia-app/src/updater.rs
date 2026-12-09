@@ -225,6 +225,73 @@ pub fn feed_configured(feed: &str, key: &str) -> bool {
     matches!(scheme.as_deref(), Some("https" | "http")) && !key.trim().is_empty()
 }
 
+pub fn backend_available() -> bool {
+    platform::Sparkle::available()
+}
+
+pub fn peek_state() -> Option<UpdaterState> {
+    UPDATER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|updater| updater.as_ref().map(Updater::state))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendStart {
+    NotTried,
+    Started,
+    Failed,
+}
+
+impl BackendStart {
+    pub fn name(self) -> &'static str {
+        match self {
+            BackendStart::NotTried => "notTried",
+            BackendStart::Started => "started",
+            BackendStart::Failed => "failed",
+        }
+    }
+}
+
+pub fn peek_backend_start() -> Option<BackendStart> {
+    UPDATER.with(|cell| {
+        cell.try_borrow().ok().and_then(|updater| {
+            updater.as_ref().map(|updater| {
+                if !updater.configured_by_bundle() {
+                    BackendStart::NotTried
+                } else if updater.sparkle.is_some() {
+                    BackendStart::Started
+                } else {
+                    BackendStart::Failed
+                }
+            })
+        })
+    })
+}
+
+pub const STARTS_ON_LAUNCH: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
+
+pub fn build_configured() -> bool {
+    configured_from(platform::info_string)
+}
+
+pub fn build_configured_peek() -> bool {
+    configured_from(platform::info_string_peek)
+}
+
+fn configured_from(info: impl Fn(&str) -> Option<String>) -> bool {
+    let feed = Updater::feed_override()
+        .or_else(|| info("SUFeedURL"))
+        .unwrap_or_default();
+    let key = info("SUPublicEDKey").unwrap_or_default();
+    feed_configured(&feed, &key)
+}
+
 pub struct Updater {
     isolated: bool,
     background: bool,
@@ -1477,11 +1544,7 @@ impl Updater {
         if self.isolated && Self::feed_override().is_none() {
             return false;
         }
-        let feed = Self::feed_override()
-            .or_else(|| platform::info_string("SUFeedURL"))
-            .unwrap_or_default();
-        let key = platform::info_string("SUPublicEDKey").unwrap_or_default();
-        feed_configured(&feed, &key)
+        build_configured()
     }
 
     pub fn configured(&self) -> bool {
@@ -1793,6 +1856,10 @@ mod platform {
             Some("nightly") => super::UpdateChannel::Nightly,
             _ => super::UpdateChannel::Stable,
         }
+    }
+
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string(key)
     }
 
     pub fn info_string(key: &str) -> Option<String> {
@@ -2147,7 +2214,8 @@ mod platform {
     }
 
     impl Sparkle {
-        pub fn start() -> Option<Sparkle> {
+        fn framework_classes() -> Option<(Retained<AnyObject>, &'static AnyClass, &'static AnyClass)>
+        {
             let bundle: Option<Retained<AnyObject>> =
                 unsafe { msg_send![class!(NSBundle), mainBundle] };
             let bundle = bundle?;
@@ -2163,6 +2231,15 @@ mod platform {
             }
             let standard_class = AnyClass::get(c"SPUStandardUserDriver")?;
             let updater_class = AnyClass::get(c"SPUUpdater")?;
+            Some((bundle, standard_class, updater_class))
+        }
+
+        pub fn available() -> bool {
+            Self::framework_classes().is_some()
+        }
+
+        pub fn start() -> Option<Sparkle> {
+            let (bundle, standard_class, updater_class) = Self::framework_classes()?;
             let delegate: Retained<UpdaterDelegate> =
                 unsafe { msg_send![UpdaterDelegate::alloc(), init] };
             let standard: Option<Retained<AnyObject>> = unsafe {
@@ -2261,7 +2338,14 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+#[path = "updater_linux.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{present_notice, relaunch_into_update};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     pub fn attach(_coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {}
     pub fn held_update_dropped() {}
@@ -2277,6 +2361,9 @@ mod platform {
     }
     pub fn info_string(_key: &str) -> Option<String> {
         None
+    }
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string(key)
     }
     pub fn default_string(_key: &str) -> Option<String> {
         None
@@ -2308,6 +2395,9 @@ mod platform {
     pub struct Sparkle;
 
     impl Sparkle {
+        pub fn available() -> bool {
+            false
+        }
         pub fn start() -> Option<Sparkle> {
             None
         }
@@ -2370,7 +2460,7 @@ mod platform {
         static ATTACHED: RefCell<Option<Attached>> = const { RefCell::new(None) };
         static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) };
         static INSTALL: RefCell<Option<Option<Install>>> = const { RefCell::new(None) };
-        static OFFERED: Cell<Option<super::UpdateChannel>> = const { Cell::new(None) };
+        static OFFERED: Cell<Option<(super::UpdateChannel, u64)>> = const { Cell::new(None) };
         static INSTALLING: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -2460,6 +2550,17 @@ mod platform {
         super::channel_of_version(&crate::cli::current_app_version())
     }
     pub fn info_string(key: &str) -> Option<String> {
+        info_string_with(key, install)
+    }
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string_with(key, peek_install)
+    }
+    fn peek_install() -> Option<Install> {
+        INSTALL
+            .with(|install| install.borrow().clone())
+            .unwrap_or_else(read_install)
+    }
+    fn info_string_with(key: &str, install: impl FnOnce() -> Option<Install>) -> Option<String> {
         let refused_override = super::Updater::feed_override()
             .is_some_and(|feed| !ardia_update_core::is_valid_windows_published_under(&feed));
         if refused_override || data_dir().is_none() || install().is_none() {
@@ -2523,8 +2624,8 @@ mod platform {
         super::staged_checked(build, channel, generation, Ok(None))
     }
 
-    fn offer(channel: super::UpdateChannel, update: PendingUpdate) {
-        OFFERED.with(|offered| offered.set(Some(channel)));
+    fn offer(channel: super::UpdateChannel, build: u64, update: PendingUpdate) {
+        OFFERED.with(|offered| offered.set(Some((channel, build))));
         set_pending(Some(update));
     }
 
@@ -2533,13 +2634,17 @@ mod platform {
         set_pending(None);
     }
 
-    fn drop_offer_from_another_channel(current: super::UpdateChannel) {
+    fn drop_offer_if(drops: impl FnOnce(super::UpdateChannel, u64) -> bool) {
         if OFFERED
             .with(Cell::get)
-            .is_some_and(|channel| channel != current)
+            .is_some_and(|(channel, build)| drops(channel, build))
         {
             drop_offer();
         }
+    }
+
+    fn drop_offer_from_another_channel(current: super::UpdateChannel) {
+        drop_offer_if(|channel, _| channel != current);
     }
 
     pub fn held_update_dropped() {
@@ -2607,6 +2712,7 @@ mod platform {
                 let shown = display_version(&offer_found.version);
                 offer(
                     channel,
+                    offer_found.build,
                     PendingUpdate {
                         version: shown.clone(),
                         downloaded: backend
@@ -2622,6 +2728,7 @@ mod platform {
                 let shown = display_version(&ready.offer.version);
                 offer(
                     channel,
+                    ready.offer.build,
                     PendingUpdate {
                         version: shown.clone(),
                         downloaded: true,
@@ -2659,9 +2766,10 @@ mod platform {
             "windows-update-install",
             crate::counted::token(),
             move || {
+                let build = ready.offer.build;
                 let held = updates::hold(&ready, channel);
                 later_on(&coordinator, Duration::ZERO, move || {
-                    held_for_quit(&backend, channel, held)
+                    held_for_quit(&backend, channel, build, held)
                 });
             },
         );
@@ -2671,14 +2779,16 @@ mod platform {
         }
     }
 
-    fn held_for_quit(
+    pub fn held_for_quit(
         backend: &Backend,
         channel: super::UpdateChannel,
+        build: u64,
         held: Result<updates::Held, updates::Failure>,
     ) {
         match held {
             Err(failure) if channel != current_channel() => {
                 INSTALLING.with(|installing| installing.set(false));
+                backend.forget_ready_of(channel, build);
                 log::info!(
                     "[updater] a {} update that no longer applies failed its check: {}",
                     super::channel_name(channel),
@@ -2708,8 +2818,8 @@ mod platform {
                     "[updater] the Windows update didn't install: {}",
                     failure.describe()
                 );
-                backend.forget_ready();
-                drop_offer();
+                backend.forget_ready_of(channel, build);
+                drop_offer_if(|offered_on, offered| offered_on == channel && offered == build);
             }
         }
     }
@@ -2719,6 +2829,9 @@ mod platform {
     }
 
     impl Sparkle {
+        pub fn available() -> bool {
+            data_dir().is_some() && peek_install().is_some()
+        }
         pub fn start() -> Option<Sparkle> {
             let downloads = data_dir()?.join(updates::DOWNLOADS_FOLDER);
             let transport = crate::net::shared_when_first_used()?;
@@ -3272,6 +3385,52 @@ mod tests {
             None,
             "a nightly check that finishes after the switch to Stable offers nothing"
         );
+        NOTED.with(|noted| noted.borrow_mut().clear());
+        platform::attach_for_test(None, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_failed_install_drops_only_its_own_build_and_keeps_a_newer_offer() {
+        use crate::windows_updates::{Backend, Failure, Feed, Install, Offer, Ready, Session};
+        let _clean = CleanState;
+        let data = tempfile::tempdir().unwrap();
+        let install = Install {
+            folder: data.path().to_path_buf(),
+            version: "0.2.51-nightly.3".to_owned(),
+            build: 7300,
+            cpu: crate::windows_updates::this_cpu(),
+        };
+        platform::attach_for_test(Some(data.path().to_path_buf()), Some(install.clone()));
+        let backend = Backend::new(
+            install,
+            Feed::release(None),
+            data.path().join("Updates"),
+            crate::net::shared_when_first_used().unwrap(),
+        );
+        let newer = Ready {
+            offer: Offer {
+                version: "0.2.51-nightly.5".to_owned(),
+                build: 7500,
+                url: String::new(),
+                sha256: [0; 32],
+                bytes: 1,
+            },
+            path: data.path().join("Updates").join("Ardia-Setup-7500.exe"),
+        };
+        CHANNEL.with(|current| current.set(NIGHTLY));
+        platform::deliver(&backend, NIGHTLY, Session::Ready(newer), false);
+        platform::held_for_quit(&backend, NIGHTLY, 7400, Err(Failure::Checksum));
+        assert_eq!(
+            pending_update(),
+            Some(PendingUpdate {
+                version: "0.2.51 Nightly 5".to_owned(),
+                downloaded: true,
+            }),
+            "a failed install of an older build keeps the newer offer another check made meanwhile"
+        );
+        platform::held_for_quit(&backend, NIGHTLY, 7500, Err(Failure::Checksum));
+        assert_eq!(pending_update(), None);
         NOTED.with(|noted| noted.borrow_mut().clear());
         platform::attach_for_test(None, None);
     }
