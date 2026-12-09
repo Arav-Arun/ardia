@@ -26,6 +26,7 @@ mod drag_rows;
 mod drop_cases;
 mod email_site;
 mod escape_fresh_tab;
+mod extension_corners;
 mod glass_material;
 mod go_button_theme;
 mod group_fades;
