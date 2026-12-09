@@ -8,6 +8,7 @@ use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::windows::WindowKind;
 use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use ardia_ui::UiHost;
+use ardia_ui::host::ExtensionCommand;
 
 fn coordinator(engine: &Arc<MockBrowserEngine>) -> Arc<AppCoordinator> {
     let store = Arc::new(BrowserStore::in_memory(
@@ -102,8 +103,11 @@ enum Close {
 
 fn close(app: &AppCoordinator, window: &WindowId, by: Close) {
     match by {
-        Close::Button => app.close_side_panel(window.clone()),
-        Close::Toolbar => app.toggle_side_panel(window.clone(), "a".into()),
+        Close::Button => app.extension_command(ExtensionCommand::CloseSidePanel(window.clone())),
+        Close::Toolbar => app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        }),
     }
     show(app, window);
 }
@@ -117,7 +121,10 @@ fn closing_a_panel_that_shows_the_same_page_on_every_tab_closes_it_in_the_window
         let one = open_tab(&app, &window, "https://one.example/");
         let two = open_tab(&app, &window, "https://two.example/");
         switch_to(&app, &window, &one);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         assert!(showing(&app, &window), "the side panel opens");
         switch_to(&app, &window, &two);
@@ -147,7 +154,10 @@ fn a_tab_with_its_own_panel_page_keeps_it_when_another_tab_closes_its_panel() {
         own_panel_page(&engine, &app, &one, "panel.html?tab=1");
         own_panel_page(&engine, &app, &two, "panel.html?tab=2");
         switch_to(&app, &window, &one);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         switch_to(&app, &window, &two);
         assert!(showing(&app, &window));
@@ -179,7 +189,10 @@ fn closing_the_default_page_keeps_it_closed_while_a_tab_keeps_its_own_page() {
         let three = open_tab(&app, &window, "https://three.example/");
         own_panel_page(&engine, &app, &one, "panel.html?tab=1");
         switch_to(&app, &window, &one);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         switch_to(&app, &window, &two);
         assert!(
@@ -203,7 +216,10 @@ fn closing_the_default_page_keeps_it_closed_while_a_tab_keeps_its_own_page() {
         );
 
         switch_to(&app, &window, &three);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         assert!(showing(&app, &window), "the toolbar button opens it again");
         app.begin_shutdown();
@@ -223,7 +239,10 @@ fn a_panel_turned_on_for_some_tabs_closes_only_on_the_tab_it_is_closed_on() {
         own_panel_page(&engine, &app, &one, "panel.html");
         own_panel_page(&engine, &app, &two, "panel.html");
         switch_to(&app, &window, &one);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         switch_to(&app, &window, &two);
         assert!(
@@ -255,7 +274,10 @@ fn opening_the_panel_again_brings_the_default_page_back_on_the_tab_it_was_closed
         let three = open_tab(&app, &window, "https://three.example/");
         own_panel_page(&engine, &app, &one, "panel.html?tab=1");
         switch_to(&app, &window, &one);
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         switch_to(&app, &window, &two);
         switch_to(&app, &window, &three);
@@ -264,7 +286,10 @@ fn opening_the_panel_again_brings_the_default_page_back_on_the_tab_it_was_closed
         close(&app, &window, by);
         switch_to(&app, &window, &two);
         assert!(!showing(&app, &window));
-        app.toggle_side_panel(window.clone(), "a".into());
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
         show(&app, &window);
         assert!(showing(&app, &window), "the toolbar button opens it again");
         switch_to(&app, &window, &three);
@@ -284,12 +309,15 @@ fn closing_the_panel_right_after_a_tab_switch_closes_the_page_it_shows() {
     let one = open_tab(&app, &window, "https://one.example/");
     let two = open_tab(&app, &window, "https://two.example/");
     switch_to(&app, &window, &one);
-    app.toggle_side_panel(window.clone(), "a".into());
+    app.extension_command(ExtensionCommand::ToggleSidePanel {
+        window: window.clone(),
+        extension_id: "a".into(),
+    });
     show(&app, &window);
     assert!(showing(&app, &window));
 
     app.dispatch(Action::ActivateTab { tab: two });
-    app.close_side_panel(window.clone());
+    app.extension_command(ExtensionCommand::CloseSidePanel(window.clone()));
     show(&app, &window);
     assert!(!showing(&app, &window));
     switch_to(&app, &window, &one);
