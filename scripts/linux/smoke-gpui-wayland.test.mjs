@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync,
 import { join } from "node:path";
 import vm from "node:vm";
 import { inflateSync } from "node:zlib";
-import { FIELD_BOX, NEW_TAB_KEYS, PAGE_COLOR, FIELD_COLOR, SMOKE_PAGE, TYPED_TEXT, VIRTUAL_POINTER_MANAGER, captureBacktrace, checkWaylandMappings, displayLaunch, encodePng, findPage, holdVirtualPointer, menuBoxOverPage, pageShare, ESCAPE_KEYS, latestViewport, libwaylandPaths, parseArgs, parsePpm, runSmoke, startSway, swayConfig, swayEnv } from "./smoke-gpui.mjs";
+import { FIELD_BOX, GRAIN_MIN_TEXTURE, NEW_TAB_KEYS, PAGE_COLOR, FIELD_COLOR, SMOKE_PAGE, TYPED_TEXT, VIRTUAL_POINTER_MANAGER, captureBacktrace, checkWaylandMappings, displayLaunch, encodePng, findPage, grainLook, holdVirtualPointer, menuBoxOverPage, pageShare, ESCAPE_KEYS, latestViewport, libwaylandPaths, parseArgs, parsePpm, runSmoke, sidebarGrainBox, startSway, swayConfig, swayEnv, texture } from "./smoke-gpui.mjs";
 import { test } from "node:test";
 import { makeTempDir, alive, OUTPUT, PAGE_RECT, FIELD_RECT, script, fakeSway, fakeSwaymsg, fakeWtype, fakeGrim, waylandApp, waylandOptions, withEnv, failingWaylandSmoke } from "./smoke-gpui-fixtures.mjs";
 
@@ -374,6 +374,9 @@ test("the Wayland smoke runs Ardia on sway with no X display, sees its page draw
   assert.match(summary, /PASS  command bar: Ctrl\+T over the page opened the command bar over it, covering 66000 of the page's pixels \(wayland-command-bar\.png\)/);
   assert.match(summary, /PASS  command bar: Escape closed it and the page shows whole again \(wayland-command-bar-closed\.png\)/);
   assert.ok(existsSync(join(out, "wayland-menu.png")) && existsSync(join(out, "wayland-menu-closed.png")));
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "look.json"), "utf8")), grainLook(0));
+  assert.match(summary, /PASS  grain: a theme with grain 1 textures the 216x270 sidebar box at \(12,550\) at \d+\.\d\d levels between neighbouring pixels, against 0\.00 at grain 0 \(wayland-sidebar-flat\.png, wayland-sidebar-grain\.png\)/);
+  assert.ok(existsSync(join(out, "wayland-sidebar-flat.png")) && existsSync(join(out, "wayland-sidebar-grain.png")));
   assert.match(summary, /PASS  \/proc maps: the browser process \d+ maps only the packaged libwayland-client\.so\.0/);
   assert.match(summary, /PASS  pages ran natively on Wayland \(wayland-1\)/);
   assert.match(summary, /PASS  quit -> exited cleanly with code 0/);
@@ -412,6 +415,36 @@ test("a command bar drawn under the page fails the Wayland smoke and keeps its f
 
 test("a menu that still covers the page after Escape fails the Wayland smoke", async (t) => {
   await failingWaylandSmoke(t, (dir) => ({ grim: fakeGrim(dir, { menuStays: true }) }), /menu: after Escape only 0\.0% of the box at \(248,276\) shows the page again/);
+});
+
+test("a sidebar that drops the theme's grain fails the Wayland smoke and keeps both frames", async (t) => {
+  const { out } = await failingWaylandSmoke(t, (dir) => ({ grim: fakeGrim(dir, { dropsGrain: true }), stageTimeoutMs: 300 }), /grain: a theme with grain 1 left the 216x270 sidebar box at \(12,550\) at 0\.00 levels between neighbouring pixels, against 0\.00 at grain 0, under the 2 more the grain draws/);
+  assert.ok(existsSync(join(out, "wayland-sidebar-flat.png")) && existsSync(join(out, "wayland-sidebar-grain.png")));
+});
+
+test("a sidebar that keeps its grain at grain 0 fails the Wayland smoke", async (t) => {
+  const { out } = await failingWaylandSmoke(t, (dir) => ({ grim: fakeGrim(dir, { keepsGrain: true }), stageTimeoutMs: 300 }), /grain: a theme with grain 0 left the 216x270 sidebar box at \(12,550\) at \d+\.\d\d levels between neighbouring pixels, not under the 2 of a smooth fill/);
+  assert.ok(existsSync(join(out, "wayland-sidebar-flat.png")));
+});
+
+test("the grain stage measures a box inside the sidebar and tells grain from a flat fill", () => {
+  const box = sidebarGrainBox(PAGE_RECT, 1);
+  assert.ok(box.x > 0 && box.x + box.width < PAGE_RECT.x, "the box stays inside the sidebar, clear of the page");
+  assert.ok(box.y >= PAGE_RECT.y + PAGE_RECT.height / 2 && box.y + box.height < PAGE_RECT.y + PAGE_RECT.height, "the box sits below the tab rows");
+  assert.deepEqual(sidebarGrainBox(PAGE_RECT, 2), { x: 24, y: 550, width: 192, height: 270 });
+  const flat = frame((fill) => fill({ x: 0, y: 0, width: PAGE_RECT.x, height: 1024 }, [160, 170, 190]));
+  assert.equal(texture(flat, box), 0);
+  const gradient = frame((fill) => {
+    for (let x = 0; x < PAGE_RECT.x; x += 1) fill({ x, y: 0, width: 1, height: 1024 }, [100 + Math.floor(x / 4), 120, 140]);
+  });
+  assert.ok(texture(gradient, box) < GRAIN_MIN_TEXTURE, "a smooth gradient is not grain");
+  const grainy = frame((fill) => {
+    fill({ x: 0, y: 0, width: PAGE_RECT.x, height: 1024 }, [160, 170, 190]);
+    for (let y = 0; y < 1024; y += 1) for (let x = (y * 3) % 4; x < PAGE_RECT.x; x += 4) fill({ x, y, width: 1, height: 1 }, [150, 160, 180]);
+  });
+  assert.ok(Math.abs(texture(grainy, box) - 5) < 0.01, "a pixel in four darker by 10 levels changes neighbours by 5 on average");
+  assert.deepEqual(grainLook(0.5).stops[0].color, grainLook(0.5).stops[1].color, "the grain theme is one flat colour");
+  assert.equal(grainLook(0.5).grain, 0.5);
 });
 
 test("an app that hears no input while no web page is open fails the Wayland smoke before any page opens", async (t) => {
