@@ -772,9 +772,32 @@ impl BrowserWindowView {
         if self.peek_motion_takes(&action, cx) {
             return;
         }
+        self.commit_rename_before_profile_switch(&action, window, cx);
         note_nested_grouping(&self.state, &action);
         self.host.dispatch(action);
         self.on_store(Topics::ALL, window, cx);
+    }
+
+    fn commit_rename_before_profile_switch(
+        &mut self,
+        action: &Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switches_profile = matches!(
+            action,
+            Action::SwitchProfile { window: target, profile }
+                if *target == self.window_id
+                    && *profile != self.shown_profile
+                    && self.state.profile(profile.as_str()).is_some()
+        );
+        if !switches_profile || self.ui.rename.is_none() {
+            return;
+        }
+        if self.rename_input.focus_handle(cx).is_focused(window) {
+            window.blur(cx);
+        }
+        self.commit_rename(window, cx);
     }
 
     fn settle_picture(&mut self, cx: &mut Context<Self>) {
@@ -1637,6 +1660,7 @@ impl BrowserWindowView {
             return;
         }
         if let Msg::Store(action) = &msg {
+            self.commit_rename_before_profile_switch(action, window, cx);
             note_nested_grouping(&self.state, action);
         }
         let Some(msg) = msg.deliver(&*self.host, Some(&self.window_id), cx) else {

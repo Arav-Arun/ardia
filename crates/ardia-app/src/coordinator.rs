@@ -323,6 +323,7 @@ pub struct Bridge {
     pub tab_switch_generation: u64,
     pub strip_follow: crate::strip_follow::StripFollow,
     pub window_profiles: HashMap<WindowId, ProfileId>,
+    pub profile_switch_refocus: HashMap<WindowId, (ProfileId, TabId)>,
     pub applied: HashMap<TabId, Applied>,
     pub default_page_zoom: HashMap<(EngineProfileId, u64), u64>,
     pub followed_page_zoom: Option<u64>,
