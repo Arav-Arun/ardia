@@ -843,6 +843,55 @@ mod mac {
         shot.save("nested-group", 0, 420);
     }
 
+    fn shoot_the_sidebar_edge_double_clicked_under_a_theme_width() {
+        let mut problems = Vec::new();
+        let look = ardia_theme::theme_look::parse_look(
+            "wide.json",
+            serde_json::json!({"metrics": {"sidebarWidth": 236}})
+                .as_object()
+                .expect("an object"),
+            &mut problems,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        ardia_theme::theme_look::set_active_look(look);
+        let mut shot = Shot::open(|host, window| {
+            titled_tabs(host, window, 5);
+            host.dispatch(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("sidebarWidth", 320.0),
+                from_sync: false,
+            });
+        });
+        let name = "sidebar-theme-width-reset";
+        shot.film_frame(name, 0, 560, 360);
+        let edge = bounds_of(&mut shot, "sidebar-resize").center();
+        mouse(
+            &mut shot,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: edge,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+                first_mouse: false,
+            }),
+        );
+        mouse(
+            &mut shot,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: edge,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+            }),
+        );
+        shot.settle();
+        shot.film_frame(name, 1, 560, 360);
+        eprintln!(
+            "{name}: sidebarWidth {}",
+            shot.host.store().snapshot().settings.sidebar_width
+        );
+        ardia_theme::theme_look::set_active_look(None);
+    }
+
     fn shoot_the_selected_row_resting_and_lifted_in_dark_green() {
         let mut tabs: Vec<TabId> = Vec::new();
         let mut shot = Shot::open(|host, window| {
@@ -1640,6 +1689,10 @@ mod mac {
             (
                 "selected-row-dark-green",
                 shoot_the_selected_row_resting_and_lifted_in_dark_green,
+            ),
+            (
+                "sidebar-theme-width-reset",
+                shoot_the_sidebar_edge_double_clicked_under_a_theme_width,
             ),
         ];
         if let Ok(only) = std::env::var("ARDIA_SHOT_ONLY") {
