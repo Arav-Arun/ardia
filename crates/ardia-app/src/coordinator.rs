@@ -355,6 +355,7 @@ pub struct Bridge {
     pub devtools_open: HashSet<TabId>,
     pub closing_windows: HashMap<EngineWindowId, crate::counted::Token>,
     pub closing_tabs: HashSet<EngineTabId>,
+    pub reparenting_tabs: HashSet<EngineTabId>,
     pub leave_states: HashMap<EngineTabId, LeaveState>,
     pub closing_rows: HashSet<TabId>,
     pub strays: HashMap<WindowId, EngineTabId>,
@@ -5754,6 +5755,10 @@ impl UiHost for AppCoordinator {
 
     fn reader_status(&self, tab_id: &TabId) -> ardia_ui::ReaderStatus {
         self.reader_status_of(tab_id)
+    }
+
+    fn installed_app(&self, tab_id: &TabId) -> Option<String> {
+        self.installed_app_for(tab_id).map(|app| app.name)
     }
 
     fn toggle_reader(&self, tab_id: TabId) {
