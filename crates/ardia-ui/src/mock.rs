@@ -399,6 +399,9 @@ struct Recorded {
     capture_shown: Option<crate::window::capture::CaptureShown>,
     #[cfg(test)]
     scrolled_down: std::collections::HashSet<TabId>,
+    native_display_picker: bool,
+    display_sources_calls: usize,
+    display_thumbnails_calls: usize,
 }
 
 pub struct MockUiHost {
@@ -678,6 +681,19 @@ impl MockUiHost {
     pub fn set_display_request(&self, tab: &TabId, request: crate::media::share::DisplayRequest) {
         self.display.lock().insert(tab.clone(), request);
         self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn set_native_display_picker(&self, enabled: bool) {
+        self.recorded.lock().native_display_picker = enabled;
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn display_sources_calls(&self) -> usize {
+        self.recorded.lock().display_sources_calls
+    }
+
+    pub fn display_thumbnails_calls(&self) -> usize {
+        self.recorded.lock().display_thumbnails_calls
     }
 
     pub fn set_share_bar(
@@ -1492,6 +1508,25 @@ impl UiHost for MockUiHost {
 
     fn display_request(&self, tab_id: &TabId) -> Option<crate::media::share::DisplayRequest> {
         self.display.lock().get(tab_id).cloned()
+    }
+
+    fn native_display_picker(&self, _tab_id: &TabId) -> bool {
+        self.recorded.lock().native_display_picker
+    }
+
+    fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
+        self.recorded.lock().display_sources_calls += 1;
+        Vec::new()
+    }
+
+    fn display_thumbnails(
+        &self,
+        _ids: &[String],
+        _width: f64,
+        _picker: &str,
+    ) -> HashMap<String, Arc<gpui::Image>> {
+        self.recorded.lock().display_thumbnails_calls += 1;
+        HashMap::new()
     }
 
     fn screen_share_command(&self, command: crate::host::ScreenShareCommand) {

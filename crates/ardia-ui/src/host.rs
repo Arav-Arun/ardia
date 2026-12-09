@@ -418,6 +418,10 @@ pub trait UiHost: Send + Sync + 'static {
         false
     }
 
+    fn native_display_picker(&self, _tab_id: &TabId) -> bool {
+        false
+    }
+
     fn display_thumbnails(
         &self,
         _ids: &[String],
