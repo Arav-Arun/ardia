@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -483,8 +484,11 @@ fn the_report_carries_only_enums_and_counts() {
     let report = run(&populated.layout, &sealer, &populated.vault);
     let json = report.to_json();
     let object = json.as_object().unwrap();
-    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["attempt", "counts", "duration_ms", "outcome", "run", "version"]);
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["attempt", "counts", "duration_ms", "outcome", "run", "version"])
+    );
     assert!(json["run"].as_str().unwrap().bytes().all(|b| b.is_ascii_hexdigit()));
     for (_, value) in json["counts"].as_object().unwrap() {
         assert!(value.is_u64());
