@@ -870,6 +870,16 @@ impl AppCoordinator {
             .map(crate::ipc::socket::ControlServer::scope)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn control_socket_fd_copies(&self) -> Vec<std::os::fd::OwnedFd> {
+        self.control_socket
+            .lock()
+            .server
+            .as_ref()
+            .map(crate::ipc::socket::ControlServer::fd_copies)
+            .unwrap_or_default()
+    }
+
     #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn control_socket_epoch(&self) -> u64 {
         self.control_socket.lock().epoch
