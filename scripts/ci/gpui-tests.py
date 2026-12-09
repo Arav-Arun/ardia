@@ -538,15 +538,15 @@ def list_nextest(flags, allowed_packages=None, custom_harnesses=(), filter_expr=
 
 
 def nextest_config(junit, *, serial_bundle_script=False):
-    parts = [f"[profile.ci.junit]\npath = {json.dumps(str(junit))}\n"]
+    serial = {"serial-secret-service": "test(secret_service)"}
     if serial_bundle_script:
-        parts.append(
-            "[test-groups.serial-bundle-script]\n"
-            "max-threads = 1\n\n"
-            "[[profile.ci.overrides]]\n"
-            'filter = "test(bundle_script::)"\n'
-            'test-group = "serial-bundle-script"\n'
-        )
+        serial["serial-bundle-script"] = "test(bundle_script::)"
+    parts = [f"[profile.ci.junit]\npath = {json.dumps(str(junit))}\n"]
+    parts += [f"[test-groups.{group}]\nmax-threads = 1\n" for group in serial]
+    parts += [
+        f"[[profile.ci.overrides]]\nfilter = {json.dumps(expr)}\ntest-group = {json.dumps(group)}\n"
+        for group, expr in serial.items()
+    ]
     return "\n".join(parts)
 
 

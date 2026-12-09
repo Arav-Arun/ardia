@@ -212,10 +212,22 @@ class DiscoveryTest(unittest.TestCase):
     def test_nextest_config_serializes_bundle_script_on_macos(self):
         plain = gpui.nextest_config(Path("/tmp/junit.xml"))
         self.assertNotIn("serial-bundle-script", plain)
+        self.assertIn('filter = "test(secret_service)"', plain)
         mac = gpui.nextest_config(Path("/tmp/junit.xml"), serial_bundle_script=True)
         self.assertIn("max-threads = 1", mac)
         self.assertIn('filter = "test(bundle_script::)"', mac)
         self.assertIn('test-group = "serial-bundle-script"', mac)
+
+    def test_nextest_config_runs_secret_service_tests_one_at_a_time_everywhere(self):
+        for serial_bundle_script in (False, True):
+            text = gpui.nextest_config(Path("/tmp/junit.xml"), serial_bundle_script=serial_bundle_script)
+            self.assertIn("[test-groups.serial-secret-service]\nmax-threads = 1\n", text)
+            self.assertIn(
+                '[[profile.ci.overrides]]\nfilter = "test(secret_service)"\ntest-group = "serial-secret-service"\n',
+                text,
+            )
+            self.assertLess(text.rindex("[test-groups."), text.index("[[profile.ci.overrides]]"))
+            self.assertEqual(text.count("[[profile.ci.overrides]]"), 2 if serial_bundle_script else 1)
 
     def test_unified_package_flags_include_harness_packages_and_features(self):
         linux_flags = gpui.package_flags(["ardia-app", "ardia-state"], gpui.LINUX_HARNESSES)
