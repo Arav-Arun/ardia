@@ -878,11 +878,20 @@ class Android:
     def stop_recording(self, handle, local):
         process, remote = handle
         still_recording = process.poll() is None
-        self.shell("pkill -INT screenrecord")
+        try:
+            self.shell("pkill -INT screenrecord")
+        except BaseException:
+            try:
+                process.kill()
+                process.wait(timeout=15)
+            except BaseException:
+                pass
+            raise
         try:
             process.wait(timeout=15)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait(timeout=15)
         hold(1.0)
         partial = local.with_name(local.name + ".partial")
         partial.unlink(missing_ok=True)
