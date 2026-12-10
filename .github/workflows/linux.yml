@@ -32,6 +32,7 @@ on:
       - "scripts/linux/**"
       - "scripts/verify-packaged-features.mjs"
       - "scripts/verify-packaged-features.test.mjs"
+      - "scripts/verify-packaged-features-client.c"
       - "scripts/lib/instance.mjs"
       - "scripts/ci/gpui-linux-dev-packages.sh"
       - "scripts/release/official-plugins.py"
