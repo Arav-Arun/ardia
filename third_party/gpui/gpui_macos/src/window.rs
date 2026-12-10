@@ -714,7 +714,7 @@ pub(crate) struct MacWindowState {
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     pub(crate) handed_window_move: Option<crate::fast::composition::HandedWindowMove>,
     pub(crate) window_move_serial: u64,
-    synthetic_drag_counter: usize,
+    pub(crate) synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
     traffic_light_frames: Option<TrafficLightFrames>,

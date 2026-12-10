@@ -785,6 +785,7 @@ fn follow_if_native_declined(state: &Rc<Mutex<MacWindowState>>, serial: u64) {
             return;
         }
         handed.following = true;
+        state.synthetic_drag_counter += 1;
     }
     follow_pointer(state);
 }
