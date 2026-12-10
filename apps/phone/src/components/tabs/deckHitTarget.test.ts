@@ -295,7 +295,8 @@ test("DeckBottomBar registers screen hit bounds accurately in native BarGlassGro
       "react-native-safe-area-context": { useSafeAreaInsets: () => ({ top: 59, right: 0, bottom: 34, left: 0 }) },
       "../../lib/deckGeometry": { floatingBarCenter: () => 58 },
       "../../state/app/haptics": { haptics: { barPress: () => undefined } },
-      "../../state/browse/store": { deckHitAccepted: () => undefined, openSpacesFromDeck: () => undefined, switchDeckIncognito: () => undefined },
+      "../../state/browse/store": { deckHitAccepted: () => undefined, newTabFromDeckPlus: () => undefined, openSpacesFromDeck: () => undefined, switchDeckIncognito: () => undefined },
+      "../../state/search/stageBar": { DECK_PLUS_MORPH_IDS: { anchor: "searchStageDeckPlus", face: "searchStageDeckPlusFace" }, reportBarPill: () => () => undefined },
       "../../state/sync/hooks": { useSyncEnabled: () => false },
       "../../state/browse/tabMenus": { menuOpenedHaptic: () => undefined },
       "../../state/telemetry/telemetry": { countUsage: () => undefined },
@@ -345,10 +346,10 @@ test("DeckBottomBar registers screen hit bounds accurately in native BarGlassGro
     deckTurn.prepareDeck({ tabId: "tab-1", order: ["tab-1"], revision: "0:" });
     deckTurn.takeDeckTurn();
 
-    const renderBar = () =>
+    const renderBar = (shown = true) =>
       runtime.render(() =>
         (runtime.react.createElement as (t: unknown, p: Record<string, unknown>) => RenderedNode)(DeckBottomBar, {
-          shown: true,
+          shown,
           barCenterY: 784,
           deckHeight: 874,
           width: 402,
@@ -390,6 +391,12 @@ test("DeckBottomBar registers screen hit bounds accurately in native BarGlassGro
   assert.deepEqual(fallbackCase.deckTurn.deckTurn.prepared.value?.controls.plus, { left: 316, top: 760, right: 364, bottom: 808 }, "fallback mode does not double-count the 38pt horizontal inset");
   assert.equal(fallbackCase.deckTurn.pressDeckControl("plus", 340, 784), true, "fallback center tap succeeds");
   assert.equal(fallbackCase.deckTurn.pressDeckControl("plus", 380, 784), false, "double-shifted tap fails in fallback mode");
+
+  const shownPlus = findNodes(nativeTree, (el) => el.props?.testID === "deckBarPlus")[0]!;
+  assert.deepEqual(shownPlus.props.morphIds, { anchor: "searchStageDeckPlus", face: "searchStageDeckPlusFace" });
+  const hiddenTree = nativeCase.renderBar(false);
+  const hiddenPlus = findNodes(hiddenTree, (el) => el.props?.testID === "deckBarPlus")[0]!;
+  assert.equal(hiddenPlus.props.morphIds, undefined);
 });
 
 test("DeckHeader registers screen hit bounds accurately in native BarGlassGroup and fallback modes", () => {
