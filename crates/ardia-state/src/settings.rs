@@ -294,8 +294,9 @@ fn parse_value<T: DeserializeOwned>(value: &Value, valid: fn(&T) -> bool) -> Opt
     T::deserialize(value).ok().filter(valid)
 }
 
-pub const RETIRED_SETTING_KEYS: [&str; 6] = [
+pub const RETIRED_SETTING_KEYS: [&str; 7] = [
     "hideBookmarksBarImport",
+    "keepTopAppsRunning",
     "profileSwitcherIcons",
     "batterySaver",
     "cleanUpInactiveTabsAfterHours",
@@ -378,7 +379,6 @@ settings! {
     after_closing_tab: "afterClosingTab" => AfterClosingTab = AfterClosingTab::PreviouslyActive, any, true;
     tab_switcher_order: "tabSwitcherOrder" => TabSwitcherOrder = TabSwitcherOrder::Recent, any, true;
     tab_switcher_view: "tabSwitcherView" => TabSwitcherView = TabSwitcherView::Thumbnails, any, true;
-    keep_top_apps_running: "keepTopAppsRunning" => bool = false, any, true;
     pinned_tabs_reopen_at_pinned_url: "pinnedTabsReopenAtPinnedUrl" => bool = true, any, true;
     tab_reorder_haptics: "tabReorderHaptics" => bool = true, any, true;
     swipe_between_tabs: "swipeBetweenTabs" => bool = true, any, true;
@@ -902,8 +902,15 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len());
         assert_eq!(Settings::from_value(Some(&Value::Object(fields))), defaults);
-        assert_eq!(SETTINGS.len(), 144);
+        assert_eq!(SETTINGS.len(), 143);
         assert_eq!(SETTINGS.iter().filter(|s| !s.config_file).count(), 18);
+    }
+
+    #[test]
+    fn a_saved_or_synced_keep_top_apps_running_is_dropped_on_load() {
+        let loaded = Settings::from_value(Some(&json!({ "keepTopAppsRunning": true })));
+        assert_eq!(loaded.get("keepTopAppsRunning"), None);
+        assert_eq!(loaded, Settings::default());
     }
 
     #[test]

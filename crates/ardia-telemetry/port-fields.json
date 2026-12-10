@@ -198,6 +198,8 @@
     "usage_counts.toolbar_extension_menu_moves": "Always zero in the old app: its only caller (ToolbarExtensions.tsx) passes the drag kind.",
     "usage_counts.toolbar_motion_page_hides": "Linux only: apps/desktop/src/shellEntry.tsx is the only caller.",
     "usage_counts.toolbar_peek_page_hides": "Linux only: apps/desktop/src/shellEntry.tsx is the only caller.",
+    "usage_counts.top_app_closes_kept_running": "Counted only while Keep Top Apps running when closed was on; the setting is retired (issue #8172), so ⌘W always unloads a Top App and nothing is ever kept running.",
+    "usage_counts.top_app_windows_closed_from_new_tab": "Counted only while Keep Top Apps running when closed was on; the setting is retired (issue #8172), so ⌘W always unloads a Top App and nothing is ever kept running.",
     "usage_counts.unclaimed_tabs_adopted": "Linux and Windows only: counted from apps/desktop/src/unclaimedTabs.ts.",
     "usage_counts.unclaimed_tabs_dropped": "Linux and Windows only: counted from apps/desktop/src/unclaimedTabs.ts.",
     "usage_counts.utility_windows_opened_floating": "Linux and Windows only: noteWindowOpenedFloating is called only from apps/desktop/src/shellEntry.tsx.",

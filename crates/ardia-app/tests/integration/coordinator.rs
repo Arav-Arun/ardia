@@ -3080,11 +3080,8 @@ fn pinned_tab_closing_and_cold_top_app_window_survival() {
     let page = setup.open(&window, "https://page.example/");
     setup.pin(&app, TabPin::TILE);
     setup.close_tabs(vec![blank], false);
-    setup.patch_settings(
-        SettingsPatch::new()
-            .set("keepTopAppsRunning", true)
-            .set("warnBeforeClosingLastTab", true),
-    );
+    setup.close_tabs(vec![app.clone()], false);
+    setup.patch_settings(SettingsPatch::new().set("warnBeforeClosingLastTab", true));
     setup.activate(&page);
     let doc = setup
         .state()
@@ -3099,7 +3096,7 @@ fn pinned_tab_closing_and_cold_top_app_window_survival() {
         IdGen::with_launch("reloaded"),
     ));
     let h = Harness::build(reloaded, |_| {});
-    assert_eq!(h.state().tabs[&app].page.kind, PageKind::Idle);
+    assert!(h.state().tabs[&app].is_unloaded());
     let state = h.state();
     assert!(ardia_app::close_warnings::leaves_empty_window(
         &state, &page

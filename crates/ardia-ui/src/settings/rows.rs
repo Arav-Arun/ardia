@@ -889,9 +889,6 @@ pub const ROWS: &[Row] = &[
     row("tabs.pinnedTabsReopenAtPinnedUrl", Tabs, "Tabs and Top Apps", "Reopen closed pinned tabs at their pinned URL", Toggle("pinnedTabsReopenAtPinnedUrl"))
         .explains("Off, a pinned tab you close comes back on the last page it showed. A pinned tab's Customize menu changes it for that tab.")
         .keys("pinned pinned url home reset reopen closed close cmd w last page last visited remember restore original url top apps arc dia"),
-    row("tabs.keepTopAppsRunning", Tabs, "Tabs and Top Apps", "Keep Top Apps running when closed", Toggle("keepTopAppsRunning"))
-        .explains("⌘W switches away but keeps the page loaded for notifications.")
-        .keys("top apps pinned tiles favorites essentials cmd w close unload keep loaded keep running background arc notifications still arrive"),
     row("tabs.closedTopAppTiles", Tabs, "Tabs and Top Apps", "Draw tiles for closed Top Apps", Toggle("closedTopAppTiles"))
         .explains("Off, Top Apps that aren't open show a faded icon.")
         .keys("pinned tiles favorites top apps tile tiles background closed open unloaded faded contrast"),
@@ -1645,7 +1642,7 @@ mod tests {
         );
         assert_eq!(
             pos(Pane::Tabs, "tabs.pinnedTabsReopenAtPinnedUrl") + 1,
-            pos(Pane::Tabs, "tabs.keepTopAppsRunning")
+            pos(Pane::Tabs, "tabs.closedTopAppTiles")
         );
         assert_eq!(
             pos(Pane::Advanced, "advanced.memorySaver") + 1,

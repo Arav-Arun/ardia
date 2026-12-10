@@ -2,13 +2,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use ardia_state::ProfileId;
-use ardia_state::settings::Settings;
+use ardia_state::settings::{RETIRED_SETTING_KEYS, Settings};
 use ardia_state::shortcuts::{Platform, Shortcut, default_sources};
 use serde_json::{Map, Value};
 
 use crate::plugins::defaults::{CONFIG_FILE, CONFIG_SETTING_KEYS, same_value};
 
-const LEGACY_SWITCHER_ICONS_KEY: &str = "profileSwitcherIcons";
 const MAX_PROVIDERS: usize = 32;
 const MAX_PROVIDER_ROWS: usize = 200;
 const QUERY_SLOT: &str = "{query}";
@@ -42,7 +41,6 @@ pub const DESCRIBED: &[(&str, &str)] = &[
     ),
     ("tabSwitcherOrder", "must be recent or inOrder"),
     ("tabSwitcherView", "must be thumbnails, compactList or none"),
-    ("keepTopAppsRunning", "must be true or false"),
     ("undoReopensClosedTab", "must be true or false"),
     ("warnBeforeMovingTabsToProfile", "must be true or false"),
     ("shareTabsAcrossWindows", "must be true or false"),
@@ -235,7 +233,7 @@ pub fn checked(
                 .push(format!("{label}: {key} can't be set from a file"));
             continue;
         }
-        if key == LEGACY_SWITCHER_ICONS_KEY {
+        if RETIRED_SETTING_KEYS.contains(&key.as_str()) {
             continue;
         }
         if !CONFIG_SETTING_KEYS.contains(&key.as_str()) {
