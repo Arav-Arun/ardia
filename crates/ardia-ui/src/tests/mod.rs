@@ -66,6 +66,7 @@ mod page_cover_shape;
 mod page_focus_after_commit;
 mod page_focus_chrome_press;
 mod page_focus_wait;
+mod page_made_blank_tab;
 mod pages;
 mod pane_animations;
 mod pane_drop_release;

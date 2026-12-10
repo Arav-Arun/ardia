@@ -288,7 +288,7 @@ pub fn ink_for(c: &Chrome, tab: Option<&Tab>) -> ToolbarInk {
 }
 
 pub fn is_new_tab_page(tab: Option<&Tab>) -> bool {
-    tab.is_none_or(|tab| ardia_state::tabs::is_new_tab_url(&tab.url))
+    tab.is_none_or(Tab::shows_new_tab)
 }
 
 pub fn shows_extension_new_tab_page(tab: Option<&Tab>, home: Option<&str>) -> bool {

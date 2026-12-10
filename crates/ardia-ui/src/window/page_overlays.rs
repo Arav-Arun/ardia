@@ -879,7 +879,10 @@ pub struct PaneOverlays {
 }
 
 pub fn shows_empty_card(state: &BrowserState, tab: &ardia_state::tabs::Tab) -> bool {
-    state.new_tab_opens_bar() && tab.url.is_empty() && state.split_of(tab.id.as_str()).is_none()
+    state.new_tab_opens_bar()
+        && tab.url.is_empty()
+        && !tab.awaits_page_address()
+        && state.split_of(tab.id.as_str()).is_none()
 }
 
 #[derive(Clone, Debug, PartialEq)]

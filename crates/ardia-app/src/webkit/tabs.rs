@@ -943,6 +943,7 @@ impl AppCoordinator {
                 profile: Some(profile),
                 opener,
                 background,
+                by_page,
                 ..NewTab::default()
             },
         });
