@@ -3240,6 +3240,18 @@ They count actions, not tabs, and never include tab IDs, URLs, titles, or Space 
 Incognito was active when Undo was tapped, in demo sessions, or while usage sharing is off. These counts
 answer whether people use each Undo action, so their usefulness can be checked after shipping.
 
+Android page swipe arbitration counts `page_swipes_system_back_yielded` when a sideways drag first crosses
+slop in a system back strip with Swipe to Navigate set to Edges or Anywhere. It reports at most once per
+drag through the existing `PageView.onPageEvent` channel, without coordinates, direction, page IDs or URLs.
+Private pages emit no event. `PageSurface` also excludes private tabs, and `countUsage` skips demo sessions
+before the usage-sharing gate counts anything. The existing daily counter caps it at 1,000,000 and sends it
+only on Android with the next daily `usage_counts`. No native pending count or new bridge is needed.
+Watch whether these yields occur on gesture-navigation phones after #8117; they count observed drags that
+start in a strip. The count is taken before Ardia checks history or whether the page can scroll that way,
+so it includes drags Ardia couldn't have navigated or the page would have kept, and it is not a count of
+swipes the strip took from Ardia. It doesn't show that Android completed a back gesture either, and
+Android can consume the touch before the page sees it, so this is not a count of every system back gesture.
+
 Off until the user chooses, in Settings (Share anonymous usage stats, with What's Sent) or on onboarding's last step. The consent model is the Mac's: nothing is sent, queued or counted while sharing is off, turning it off drops the queue, the day's counts and any request in flight at once, and an install ID is made only the first time sharing is turned on. Unlike the Mac, the phone sends no `daily_active` ping while sharing is off.
 
 The gate is one file, `apps/phone/src/lib/telemetryGate.ts` (`createGate`): every capture, count and send goes through `isSharing()` there, and `state/telemetry/telemetry.ts` makes the app's one instance on the preferences table (`telemetry.sharing`, `telemetry.installId`, `telemetry.daily`, none of which the old iPhone app's import can set). The schema is `lib/telemetrySchema.ts`: every field is a fixed value, an enum, a bounded count or duration, or a version or UUID pattern, and a record that fails it is never queued. The OTLP encoding is shared with the Mac through `packages/core/src/telemetryWire.ts`.

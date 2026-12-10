@@ -79,6 +79,7 @@ export type PageViewProps = ViewProps & {
   pullToRefresh?: boolean;
   surfaceColor?: ColorValue;
   onSwipedPastHistory?: (direction: PageSwipeDirection) => void;
+  onSystemBackStripYielded?: () => void;
   onPageState?: (state: PageState) => void;
   onPageTone?: (tone: PageTone) => void;
   onPageError?: (error: PageError) => void;
@@ -279,6 +280,7 @@ export type PageEventPayload =
   | { name: "savedStateNeeded"; pageId: string }
   | { name: "coverHidden"; reason: "drawn" | "cap"; found: boolean; cover?: string; document?: number }
   | { name: "swipedPastHistory"; direction: PageSwipeDirection }
+  | { name: "systemBackStripYielded" }
   | ({ name: "error" } & PageError);
 
 export type DownloadProgress = {

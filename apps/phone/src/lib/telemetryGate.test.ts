@@ -394,3 +394,27 @@ test("undo counts require consent, roll over as counts only, and are deleted whe
   assert.equal(h.stored.get(DAILY_KEY), undefined);
   assert.equal(h.gate.pending(), 0);
 });
+
+test("system back strip yields require sharing, roll into one daily record, and are erased on opt-out", async () => {
+  const { gate, stored, writes, advance, runTimers, sent } = harness();
+  writes.length = 0;
+  gate.count("page_swipes_system_back_yielded");
+  assert.deepEqual(writes, []);
+  gate.setSharing(true, "settings");
+  gate.count("page_swipes_system_back_yielded");
+  gate.count("page_swipes_system_back_yielded");
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!).page_swipes_system_back_yielded, 2);
+  advance(DAY);
+  gate.rollDaily();
+  gate.rollDaily();
+  await runTimers();
+  const usage = sent().filter((record) => record.event === "usage_counts");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.properties.page_swipes_system_back_yielded, 2);
+  assert.deepEqual(recordProblems(usage[0]!), []);
+  gate.count("page_swipes_system_back_yielded");
+  gate.setSharing(false, "settings");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+  gate.count("page_swipes_system_back_yielded");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+});
