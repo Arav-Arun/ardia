@@ -548,6 +548,105 @@ mod mac {
         film_a_group_folding("fold-active-outside", None, false);
     }
 
+    fn film_a_space_switch_between_top_apps_and_none() {
+        for appearance in ["dark", "light"] {
+            let mut spaces = None;
+            let mut shot = Shot::open(|host, window| {
+                host.dispatch(Action::UpdateSettings {
+                    patch: SettingsPatch::new()
+                        .set("addressBar", "sidebar")
+                        .set("appearance", appearance),
+                    from_sync: false,
+                });
+                let open = |name: &str| -> TabId {
+                    host.store()
+                        .dispatch(Action::NewTab {
+                            window: window.clone(),
+                            tab: NewTab {
+                                url: Some(format!("https://{name}.example/")),
+                                ..NewTab::default()
+                            },
+                        })
+                        .expect("a new tab")
+                        .tab
+                        .expect("the tab")
+                };
+                let (home, top_row) = {
+                    let state = host.store().snapshot();
+                    let opened = state.window(window.as_str()).expect("the window");
+                    (
+                        opened.profile_id.clone(),
+                        opened
+                            .active_tab()
+                            .cloned()
+                            .expect("the window's first tab"),
+                    )
+                };
+                for name in ["tasks", "search"] {
+                    host.dispatch(Action::SetPin {
+                        tab: open(name),
+                        pin: Some(ardia_state::model::TabPin::TILE),
+                    });
+                }
+                open("home-second");
+                host.dispatch(Action::ActivateTab { tab: top_row });
+                host.dispatch(Action::CreateProfile {
+                    name: "Work".into(),
+                    color: None,
+                    icon: None,
+                });
+                let work = host
+                    .store()
+                    .snapshot()
+                    .profile_order
+                    .iter()
+                    .find(|p| **p != home)
+                    .cloned()
+                    .expect("the work space");
+                host.dispatch(Action::SwitchProfile {
+                    window: window.clone(),
+                    profile: work.clone(),
+                });
+                let work_top = host
+                    .store()
+                    .snapshot()
+                    .window(window.as_str())
+                    .and_then(|opened| opened.active_tab().cloned());
+                let first = open("work-first");
+                open("work-second");
+                host.dispatch(Action::ActivateTab {
+                    tab: work_top.unwrap_or(first),
+                });
+                host.dispatch(Action::SwitchProfile {
+                    window: window.clone(),
+                    profile: home.clone(),
+                });
+                spaces = Some((home, work));
+            });
+            let (home, work) = spaces.expect("two spaces");
+            let name = format!("space-switch-top-apps-{appearance}");
+            let frame = std::time::Duration::from_micros(16_667);
+            ardia_ui::sidebar::motion_clock::step_by_hand();
+            for _ in 0..15 {
+                ardia_ui::sidebar::motion_clock::advance(frame);
+                shot.film_frame(&name, 0, 240, 240);
+            }
+            let mut n = 0;
+            for profile in [work, home] {
+                shot.host.dispatch(Action::SwitchProfile {
+                    window: shot.window.clone(),
+                    profile,
+                });
+                for _ in 0..30 {
+                    n += 1;
+                    shot.film_frame(&name, n, 240, 240);
+                    ardia_ui::sidebar::motion_clock::advance(frame);
+                }
+            }
+            ardia_ui::sidebar::motion_clock::run_freely();
+        }
+    }
+
     fn film_the_sidebar_closing() {
         let mut tabs: Vec<TabId> = Vec::new();
         let mut shot = Shot::open(|host, window| tabs = titled_tabs(host, window, 6));
@@ -2729,6 +2828,10 @@ mod mac {
                 film_folding_a_group_with_the_active_tab_outside,
             ),
             ("sidebar-close", film_the_sidebar_closing),
+            (
+                "space-switch-top-apps",
+                film_a_space_switch_between_top_apps_and_none,
+            ),
             ("hold-on-tab", film_holding_a_tab_on_another),
             (
                 "drop-under-pinned-group",

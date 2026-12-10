@@ -1572,9 +1572,11 @@ impl Element for CachedSlidingPage {
         let window_key = self.slot_key.split(':').next().unwrap_or("");
         let settle_before = crate::primitives::virtual_list::settle_generation();
         let assets_before = window.pending_asset_loads();
-        let ((_, dropped_deferred), debug_bounds) = window.capture_debug_bounds(|window| {
-            window.prepaint_inert_for_snapshot(capture_mask, |window| {
-                element.prepaint_at(gpui::point(px(0.0), px(0.0)), window, cx);
+        let ((_, dropped_deferred), debug_bounds) = list_motion::drawn_from(bounds.origin, || {
+            window.capture_debug_bounds(|window| {
+                window.prepaint_inert_for_snapshot(capture_mask, |window| {
+                    element.prepaint_at(gpui::point(px(0.0), px(0.0)), window, cx);
+                })
             })
         });
         let cacheable = !dropped_deferred
@@ -1620,9 +1622,11 @@ impl Element for CachedSlidingPage {
                 let window_key = self.slot_key.split(':').next().unwrap_or("");
                 let assets_before = window.pending_asset_loads();
                 let ((snapshot, paint_debug_bounds), painted_log) = paint_log::capture(|| {
-                    window.capture_debug_bounds(|window| {
-                        window.capture_scene_snapshot(capture_mask, |window| {
-                            element.paint(window, cx);
+                    list_motion::drawn_from(bounds.origin, || {
+                        window.capture_debug_bounds(|window| {
+                            window.capture_scene_snapshot(capture_mask, |window| {
+                                element.paint(window, cx);
+                            })
                         })
                     })
                 });
