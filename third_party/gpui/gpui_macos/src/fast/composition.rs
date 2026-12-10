@@ -679,6 +679,123 @@ fn window_move_follows_press(current: NSEventType) -> bool {
     current == NSEventType::LeftMouseDragged
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HandedWindowMove {
+    serial: u64,
+    pointer: NSPoint,
+    origin: NSPoint,
+    following: bool,
+}
+
+impl HandedWindowMove {
+    fn origin_at(&self, pointer: NSPoint) -> NSPoint {
+        NSPoint::new(
+            self.origin.x + pointer.x - self.pointer.x,
+            self.origin.y + pointer.y - self.pointer.y,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandedMoveStep {
+    Pass,
+    Follow,
+    FollowAndRelease,
+    Release,
+}
+
+fn handed_move_step(handed: Option<&HandedWindowMove>, event: NSEventType) -> HandedMoveStep {
+    let Some(handed) = handed else {
+        return HandedMoveStep::Pass;
+    };
+    match (handed.following, event) {
+        (true, NSEventType::LeftMouseDragged) => HandedMoveStep::Follow,
+        (_, NSEventType::LeftMouseDown) => HandedMoveStep::Release,
+        (true, NSEventType::LeftMouseUp) => HandedMoveStep::FollowAndRelease,
+        (false, NSEventType::LeftMouseUp) => HandedMoveStep::Release,
+        _ => HandedMoveStep::Pass,
+    }
+}
+
+fn native_move_declined(handed: &HandedWindowMove, serial: u64, button_held: bool) -> bool {
+    handed.serial == serial && !handed.following && button_held
+}
+
+fn left_button_held() -> bool {
+    let buttons: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    buttons & 1 != 0
+}
+
+unsafe fn screen_point_of(window: Id, event: Id) -> NSPoint {
+    unsafe {
+        let in_window: NSPoint = msg_send![event, locationInWindow];
+        msg_send![window, convertPointToScreen: in_window]
+    }
+}
+
+fn follow_pointer(state: &Rc<Mutex<MacWindowState>>) {
+    let (window, next) = {
+        let state = state.lock();
+        let Some(handed) = state.handed_window_move.filter(|handed| handed.following) else {
+            return;
+        };
+        let pointer: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+        (state.native_window, handed.origin_at(pointer))
+    };
+    unsafe {
+        let frame: NSRect = msg_send![window, frame];
+        if frame.origin == next {
+            return;
+        }
+        let screen: Id = msg_send![window, screen];
+        let constrained: NSRect = msg_send![
+            window,
+            constrainFrameRect: NSRect::new(next, frame.size),
+            toScreen: screen
+        ];
+        let _: () = msg_send![window, setFrameOrigin: constrained.origin];
+    }
+}
+
+fn follow_if_native_declined(state: &Rc<Mutex<MacWindowState>>, serial: u64) {
+    {
+        let mut state = state.lock();
+        let Some(handed) = state.handed_window_move.as_mut() else {
+            return;
+        };
+        if handed.serial != serial {
+            return;
+        }
+        if !native_move_declined(handed, serial, left_button_held()) {
+            state.handed_window_move = None;
+            return;
+        }
+        handed.following = true;
+    }
+    follow_pointer(state);
+}
+
+pub(crate) fn follow_handed_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
+    let event_type: NSEventType = unsafe { msg_send![event, type] };
+    let step = handed_move_step(state.lock().handed_window_move.as_ref(), event_type);
+    match step {
+        HandedMoveStep::Pass => false,
+        HandedMoveStep::Follow => {
+            follow_pointer(state);
+            true
+        }
+        HandedMoveStep::FollowAndRelease => {
+            follow_pointer(state);
+            state.lock().handed_window_move = None;
+            false
+        }
+        HandedMoveStep::Release => {
+            state.lock().handed_window_move = None;
+            false
+        }
+    }
+}
+
 pub(crate) fn start_window_move(
     state: &Rc<Mutex<MacWindowState>>,
     press: Option<Retained<AnyObject>>,
@@ -703,7 +820,39 @@ pub(crate) fn start_window_move(
             (Some(press), Some(current_type)) if window_move_follows_press(current_type) => press,
             _ => current,
         };
-        let _: () = msg_send![window, performWindowDragWithEvent: event];
+        let event_type: Option<NSEventType> = (!event.is_null()).then(|| msg_send![event, type]);
+        let selector = sel!(performWindowDragWithEvent:completionHandler:);
+        let completes: bool = msg_send![window, respondsToSelector: selector];
+        let pressed = matches!(
+            event_type,
+            Some(NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged)
+        );
+        if !(completes && pressed) {
+            let _: () = msg_send![window, performWindowDragWithEvent: event];
+            return;
+        }
+        let pointer = screen_point_of(window, event);
+        let frame: NSRect = msg_send![window, frame];
+        let origin = frame.origin;
+        let serial = {
+            let mut state = state.lock();
+            state.window_move_serial = state.window_move_serial.wrapping_add(1);
+            state.handed_window_move = Some(HandedWindowMove {
+                serial: state.window_move_serial,
+                pointer,
+                origin,
+                following: false,
+            });
+            state.window_move_serial
+        };
+        let weak = Rc::downgrade(state);
+        let finished = block2::RcBlock::new(move |_: Bool| {
+            if let Some(state) = weak.upgrade() {
+                follow_if_native_declined(&state, serial);
+            }
+        });
+        let _: () =
+            msg_send![window, performWindowDragWithEvent: event, completionHandler: &*finished];
     }
 }
 
