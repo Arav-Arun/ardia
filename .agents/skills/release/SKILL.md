@@ -61,7 +61,7 @@ For each fix:
      .claude/skills/release/scripts/nightly-gate.sh <version> <dry-run id>    # about 15 min on mini
      ```
      It runs `scripts/benchmarks/desktop/quick-gate.sh` on mini under the perflab lock: CI's signed candidate against
-     the previous published nightly (its DMG from GitHub), two interleaved rounds, five rows (launch → window with
+     the previous published nightly (both DMGs downloaded on the Mac running it and copied over, so mini never needs to reach GitHub), two interleaved rounds, five rows (launch → window with
      its content, tab switch → shown, idle wakeups at 1 tab in the browser process, profile swipe → main-thread turn
      p99, new window → on screen; `scripts/benchmarks/perf/README.md` › The quick nightly gate). The smoke test of the same
      candidate runs beside it. Exit 0 passes; 1 is a FAIL: don't publish, report the failing rows with both medians
