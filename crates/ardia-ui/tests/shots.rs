@@ -1976,6 +1976,147 @@ mod mac {
         }
     }
 
+    fn tabs_awake_in_chromium(
+        host: &MockUiHost,
+        window: &WindowId,
+        appearance: &str,
+        layout: TabLayout,
+    ) -> Vec<TabId> {
+        host.dispatch(Action::SetTabLayout {
+            window: Some(window.clone()),
+            layout,
+        });
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", appearance)
+                .set("fadeUnloadedTabs", true),
+            from_sync: false,
+        });
+        let titles = ["Inbox", "Quarterly plan", "Design review", "Release notes"];
+        let tabs: Vec<TabId> = titles
+            .iter()
+            .enumerate()
+            .filter_map(|(n, title)| {
+                let tab = host
+                    .store()
+                    .dispatch(Action::NewTab {
+                        window: window.clone(),
+                        tab: NewTab {
+                            url: Some(format!("https://bulk-sleep{n}.example/")),
+                            ..NewTab::default()
+                        },
+                    })
+                    .expect("a new tab")
+                    .tab?;
+                host.dispatch(Action::UpdatePage {
+                    tab: tab.clone(),
+                    update: ardia_state::actions::PageUpdate {
+                        title: Some((*title).into()),
+                        engine_tab_id: Some(Some(format!("engine-{n}"))),
+                        ..Default::default()
+                    },
+                });
+                Some(tab)
+            })
+            .collect();
+        host.dispatch(Action::ActivateTab {
+            tab: tabs[0].clone(),
+        });
+        tabs
+    }
+
+    fn right_click(shot: &mut Shot, at: Point<Pixels>) {
+        for input in [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Right,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            }),
+        ] {
+            mouse(shot, input);
+        }
+        shot.settle();
+    }
+
+    fn drawn(shot: &mut Shot, selector: &str) -> Option<gpui::Bounds<Pixels>> {
+        shot.settle();
+        shot.cx
+            .update_window(shot.handle, |_, window, _| window.debug_bounds(selector))
+            .expect("the window is open")
+    }
+
+    fn pick_and_reopen(shot: &mut Shot, name: &str, item: &str, reopen_at: Point<Pixels>) {
+        let Some(bounds) = drawn(shot, item) else {
+            eprintln!("{name}: {item} is not in the menu");
+            return;
+        };
+        press(shot, bounds.center());
+        shot.film_frame(&format!("{name}-slept"), 0, 300, 260);
+        right_click(shot, reopen_at);
+        shot.film_frame(&format!("{name}-reopened"), 0, 560, 620);
+    }
+
+    fn shoot_bulk_sleep_tab_menus() {
+        for appearance in ["light", "dark"] {
+            let mut tabs: Vec<TabId> = Vec::new();
+            let mut shot = Shot::open(|host, window| {
+                tabs = tabs_awake_in_chromium(host, window, appearance, TabLayout::Sidebar)
+            });
+            let background = row_centre(&mut shot, tabs[2].as_str());
+            right_click(&mut shot, background);
+            let name = format!("bulk-sleep-sidebar-one-{appearance}");
+            shot.film_frame(&name, 0, 560, 620);
+            pick_and_reopen(&mut shot, &name, "menu-sleepOthers", background);
+
+            let mut tabs: Vec<TabId> = Vec::new();
+            let mut shot = Shot::open(|host, window| {
+                tabs = tabs_awake_in_chromium(host, window, appearance, TabLayout::Sidebar)
+            });
+            shot.act(Action::SelectTabs {
+                window: shot.window.clone(),
+                tabs: vec![tabs[0].clone(), tabs[2].clone()],
+            });
+            let selected = row_centre(&mut shot, tabs[2].as_str());
+            right_click(&mut shot, selected);
+            let name = format!("bulk-sleep-sidebar-selection-{appearance}");
+            shot.film_frame(&name, 0, 560, 620);
+            pick_and_reopen(&mut shot, &name, "menu-sleepOthers", selected);
+
+            let mut tabs: Vec<TabId> = Vec::new();
+            let mut shot = Shot::open(|host, window| {
+                tabs = tabs_awake_in_chromium(host, window, appearance, TabLayout::Sidebar)
+            });
+            shot.act(Action::SetTabLayout {
+                window: Some(shot.window.clone()),
+                layout: TabLayout::Top,
+            });
+            shot.act(Action::SelectTabs {
+                window: shot.window.clone(),
+                tabs: vec![tabs[1].clone(), tabs[3].clone()],
+            });
+            let chip = ardia_ui::sidebar::strip_hover::with(shot.window.as_str(), |s| {
+                s.anchors.get(&tabs[3]).copied()
+            })
+            .expect("the chip is placed")
+            .center();
+            right_click(&mut shot, chip);
+            let name = format!("bulk-sleep-strip-selection-{appearance}");
+            shot.film_frame(&name, 0, 1400, 360);
+            if let Some(bounds) = drawn(&mut shot, "menu-sleep") {
+                press(&mut shot, bounds.center());
+                shot.film_frame(&format!("{name}-slept"), 0, 1400, 60);
+            }
+        }
+    }
+
     fn shoot_the_sidebar_media_card() {
         for dark in [false, true] {
             for muted in [false, true] {
@@ -2375,6 +2516,7 @@ mod mac {
                 shoot_a_scrolled_arc_sidebar_with_its_field_hidden,
             ),
             ("sidebar-media-card", shoot_the_sidebar_media_card),
+            ("bulk-sleep-menus", shoot_bulk_sleep_tab_menus),
         ];
         if let Ok(only) = std::env::var("ARDIA_SHOT_ONLY") {
             for &(name, film) in films {

@@ -129,6 +129,7 @@ fn the_tab_menu_carries_the_old_symbols_and_shortcuts(cx: &mut TestAppContext) {
         "Duplicate [plus.square.on.square]",
         "Move to [arrow.up.forward.square]",
         "Customize [slider.horizontal.3]",
+        "Sleep Other Tabs [moon.zzz]",
         "Close Tab [xmark]",
         "Close Tabs [xmark.square]",
     ] {
@@ -339,6 +340,7 @@ fn the_shown_tabs_native_menu_matches_the_old_reference_dump(cx: &mut TestAppCon
     }
     expected.extend(
         [
+            "Sleep Other Tabs [moon.zzz] (off)",
             "---",
             "Close Tab [xmark] ⌘W",
             "Close Tabs [xmark.square] ›",

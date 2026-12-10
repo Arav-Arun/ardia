@@ -1820,6 +1820,8 @@
  "Skip ahead 15 seconds": "前进 15 秒",
  "Skip back 15 seconds": "后退 15 秒",
  "Sleep": "休眠",
+ "Sleep Other Tabs": "休眠其他标签页",
+ "Sleep Selected Tabs": "休眠选中的标签页",
  "Sleep Tab": "休眠标签页",
  "Sleep Tabs": "休眠标签页",
  "Sleep tabs unused for": "休眠闲置超过以下时间的标签页",

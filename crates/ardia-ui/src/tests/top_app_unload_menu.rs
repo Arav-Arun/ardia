@@ -140,3 +140,48 @@ fn unload_shows_the_close_tab_hint_only_where_close_tab_unloads(cx: &mut TestApp
     browser.act(cx, Action::ActivateTab { tab: regular });
     assert_eq!(unload_hint(&browser, &tile), None);
 }
+
+#[gpui::test]
+fn sleep_selected_tabs_leaves_a_loaded_top_app_to_unload(cx: &mut TestAppContext) {
+    let (browser, tile, regular) = with_tile(cx);
+    let other = browser.new_tab(cx, "https://example.org/other");
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: regular.clone(),
+        },
+    );
+    for (idx, tab) in [&regular, &other, &tile].iter().enumerate() {
+        browser.act(
+            cx,
+            Action::UpdatePage {
+                tab: (*tab).clone(),
+                update: ardia_state::PageUpdate {
+                    engine_tab_id: Some(Some(format!("engine-{idx}"))),
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    assert!(loaded(&browser, &tile));
+    let state = browser.state();
+    let window = state
+        .window(browser.window.as_str())
+        .map(|w| w.as_ref().clone())
+        .expect("window");
+    let menu = crate::popovers::menu_items::multi_tab_menu(&state, &window, &[other.clone(), tile]);
+    let Some(crate::popovers::context_menu::MenuEntry::Item(item)) =
+        crate::popovers::context_menu::find(&menu, &["Sleep Selected Tabs"])
+    else {
+        panic!("Sleep Selected Tabs missing");
+    };
+    let targets = item.msgs.iter().find_map(|msg| match msg {
+        crate::msg::Msg::SleepFromMenu(tabs) => Some(tabs.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        targets,
+        Some(vec![other]),
+        "a loaded Top App unloads from its own menu instead of sleeping"
+    );
+}
