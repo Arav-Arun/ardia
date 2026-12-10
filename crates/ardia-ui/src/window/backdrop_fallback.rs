@@ -102,16 +102,9 @@ impl FallbackBackdrop {
     }
 
     pub fn base_gradient(&self, size: [f32; 2]) -> BackdropGradient {
-        self.gradients.base.unwrap_or_else(|| {
-            let (start, end) = spec_gradient_points(self.spec.gradient_angle, size[0], size[1]);
-            BackdropGradient::new(
-                [self.spec.top, self.spec.mid, self.spec.bottom]
-                    .into_iter()
-                    .zip(self.spec.gradient_stops),
-                start,
-                end,
-            )
-        })
+        self.gradients
+            .base
+            .unwrap_or_else(|| crate::window::backdrop::spec_gradient(&self.spec, size))
     }
 
     pub fn color_at(&self, at: [f32; 2], size: [f32; 2]) -> Rgba {
