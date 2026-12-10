@@ -18,6 +18,7 @@ import { PressedGlyph } from "../ui/PressInPlace";
 import { FabricCatchUp } from "../ui/FabricCatchUp";
 import { ChromeGlass } from "../browsing/ChromeGlass";
 import { BarGlassGroup, useBarGlassGroup } from "../browsing/BarGlass";
+import { TintedBar } from "../browsing/barTint";
 import { deckLook } from "./deckLook";
 import { useKeyboardTopFromBottom } from "../search/useKeyboardHeight";
 import { FadingGlyphs, GlassCircleButton, PlusMenuButton, type ChromeFade } from "./ChromeButtons";
@@ -342,6 +343,7 @@ export function DeckBottomBar({ searchOpener, moreOpener, spacesOpener, shown, b
     </DeckHitTarget>
   );
   return (
+    <TintedBar>
     <Animated.View pointerEvents="box-none" style={[styles.place, rest, riseStyle]}>
       {shown ? <FabricCatchUp motion={riseNow} testID="deckBarFabricCatchUp" /> : null}
       {shown && LIVE_KEYBOARD ? <LiveKeyboardTop into={keyboardTop} /> : null}
@@ -377,6 +379,7 @@ export function DeckBottomBar({ searchOpener, moreOpener, spacesOpener, shown, b
         </View>
       ) : null}
     </Animated.View>
+    </TintedBar>
   );
 }
 
