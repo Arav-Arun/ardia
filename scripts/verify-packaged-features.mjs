@@ -74,7 +74,7 @@ export const KNOWN_GAPS = {
   macos: {},
   windows: {},
   linux: {
-    "adblock.settings": { issue: "#7376", symptom: "blocker-unavailable" },
+    "adblock.settings": { issue: "#7842", symptom: "blocker-unavailable" },
   },
 };
 
