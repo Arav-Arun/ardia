@@ -234,6 +234,7 @@ test("known gaps turn a failure showing the known symptom into XFAIL, never an u
   assert.deepEqual(knownGaps("macos", { extra: ["extensions.page"] }), { "extensions.page": "--known" });
   assert.deepEqual(knownGaps("windows"), {}, "Windows enforces every check: #7450 is fixed and chrome://extensions renders");
   assert.equal(knownGaps("linux")["copy.platform"], undefined, "#7450 is fixed, so Sync copy is enforced on Linux");
+  assert.equal(knownGaps("linux")["adblock.settings"], undefined, "#7842 is fixed, so Content Blocking settings are enforced on Linux");
 });
 
 test("a known gap that names its symptom excuses only that symptom", () => {
@@ -248,7 +249,7 @@ test("a known gap that names its symptom excuses only that symptom", () => {
   assert.equal(judgeBlockerSettings({ ...READY_BLOCKER, ready: false, error: "unavailable" }).symptom, "blocker-unavailable");
   assert.equal(judgeBlockerSettings({ ...READY_BLOCKER, enabled: false }).symptom, "blocker-off");
   assert.deepEqual(gapOf("#7450"), { issue: "#7450", symptom: null });
-  assert.deepEqual(gapOf(KNOWN_GAPS.linux["adblock.settings"]), { issue: "#7842", symptom: "blocker-unavailable" });
+  assert.deepEqual(gapOf(gaps["adblock.settings"]), { issue: "#7376", symptom: "blocker-unavailable" });
 });
 
 test("markdown lists every check and says what is enforced", () => {

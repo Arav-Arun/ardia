@@ -73,9 +73,7 @@ export const CHECKS = [
 export const KNOWN_GAPS = {
   macos: {},
   windows: {},
-  linux: {
-    "adblock.settings": { issue: "#7842", symptom: "blocker-unavailable" },
-  },
+  linux: {},
 };
 
 export const FORBIDDEN_COPY = ["iCloud Drive", "this Mac", "Open iCloud Settings"];
