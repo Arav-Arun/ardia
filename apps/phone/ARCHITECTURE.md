@@ -4422,16 +4422,18 @@ Not audited at all: Compose's `SyncSetupContent` internals inside onboarding.
   Watch the consent-gated `usage_counts.bottom_bar_collapses` count, never recorded in Incognito; on iPhone it
   counts only the open Duo's squeeze. This measures
   collapse use, not frame smoothness. Smoothness and viewport resize counts still need real-device captures.
+  The collapsed-pill reservation fix (#8187) adds no telemetry: it computes a deterministic layout inset, adds no
+  user action, and keeps this existing consent-gated daily count. Geometry regressions belong in `barCollapse.test.ts`.
 
 - The page under the bar (the owner's decision, 2026-11-16, revised 2026-11-22).
   - **iPhone:** the page runs full screen under the glass bar, and WebKit gets the covered edges as
     `obscuredContentInsets`, so fixed footers and the page's last lines stay above the bar.
-  - **Android, with Collapse Bottom Bar on (the default):** the page runs full screen under the bar and the host
-    pill, as on iPhone, with no fade over it (the owner, 2026-11-22: iPhone keeps its fade). The page is never resized while
-    scrolling, so no flat band shows behind the pill. Android's WebView has no obscured-insets equivalent (only
-    `viewport-fit=cover` pages on WebView 140 and later get `env(safe-area-inset-*)`), so a fixed footer sits
-    under the bar until a scroll down folds it to the pill, and the page's last lines sit under the pill's base.
-    The owner chose that over the band on 2026-11-22.
+  - **Android, with Collapse Bottom Bar on (the default):** Android's WebView has no obscured-insets equivalent
+    (only `viewport-fit=cover` pages on WebView 140 and later get `env(safe-area-inset-*)`). The page reserves the
+    collapsed pill's top edge from the screen bottom (#8187): navigation inset plus Material You's bar inset and
+    pill height, or Liquid Glass's floating control bottom plus its host pill height. `collapsedPillBottom` shares
+    the rendered layout tokens. This reservation stays constant through folding and unfolding, so scrolling never
+    resizes the page. Full-screen video, Find and search clear it. iPhone keeps its full bar scroll inset.
   - **Android, with Collapse Bottom Bar off:** the bar never moves, so the page stops at its top and the band
     under it takes the page's bottom tone; otherwise the page's end could never scroll clear of it.
   - **A page that fits the screen** (#7361): a page whose own document can't scroll gives no scroll to fold the bar
