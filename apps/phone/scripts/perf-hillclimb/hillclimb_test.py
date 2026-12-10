@@ -214,12 +214,12 @@ class Records(unittest.TestCase):
             path.chmod(stat.S_IRWXU)
         shutil.rmtree(self.folder, ignore_errors=True)
 
-    def test_version_14_gesture_placements_are_reanalysed_but_current_bundles_are_reused(self):
+    def test_version_15_and_older_bundles_are_reanalysed_but_version_16_is_reused(self):
         out = self.folder / "ios" / "label"
         (out / "frames" / "pinch-zoom" / "main").mkdir(parents=True)
         part = {"part": "main", "recording": "main.mp4", "capture_id": "capture"}
         (out / "raw.json").write_text(json.dumps({"scenarios": {"pinch-zoom": [part]}}))
-        for version, reanalysed in ((14, True), (15, False)):
+        for version, reanalysed in ((14, True), (15, True), (16, False)):
             with self.subTest(version=version):
                 cached = {"analysis_version": version, "capture_id": "capture", "frames_extracted": 0, "gesture_telemetry_sha1": None}
                 (out / "summary.json").write_text(json.dumps({"scenarios": {"pinch-zoom": [{**part, "recording_analysis": cached}]}}))
@@ -231,6 +231,38 @@ class Records(unittest.TestCase):
                     analyse.assert_not_called()
                     summary = json.loads((out / "summary.json").read_text())
                     self.assertEqual(summary["scenarios"]["pinch-zoom"][0]["recording_analysis"], cached)
+
+    def test_typing_cache_retries_failed_or_missing_measurements_and_reuses_success(self):
+        event = {"kind": "keystroke received by the app", "response_ms": None, "settle_ms": None, "settled_before_next_input": False}
+        success = {"keystrokes": [{"at_s": 0.3, "echo_ms": 200, "suggestions_ms": 200}], "echoes_seen": "1 of 1"}
+        for platform in ("android", "ios"):
+            out = self.folder / platform / "label"
+            (out / "frames" / "typing" / "main").mkdir(parents=True)
+            for source in ("raw", "cached"):
+                for echo in (None, {"error": "typing echo unmeasured: failed region pass"}, success):
+                    with self.subTest(platform=platform, source=source, echo=echo):
+                        part = {"part": "main", "recording": "main.mp4", "capture_id": "capture"}
+                        cached = {"analysis_version": 16, "capture_id": "capture", "frames_extracted": 0, "gesture_telemetry_sha1": None}
+                        if source == "raw":
+                            part["inputs_epoch"] = [{"kind": event["kind"], "epoch": 1000.3}]
+                        else:
+                            cached["inputs"] = [event]
+                        if echo is not None:
+                            cached["typing_echo"] = echo
+                        (out / "raw.json").write_text(json.dumps({"scenarios": {"typing": [part]}}))
+                        (out / "summary.json").write_text(json.dumps({"scenarios": {"typing": [{**part, "recording_analysis": cached}]}}))
+                        refreshed = {**cached, "typing_echo": success}
+                        with patch.object(hillclimb, "OUT_ROOT", self.folder), patch.object(hillclimb, "analyse_part", side_effect=lambda platform, out, name, part: part.update(recording_analysis=refreshed)) as analyse:
+                            hillclimb.build_bundle(platform, "label")
+                            if echo == success:
+                                analyse.assert_not_called()
+                            else:
+                                analyse.assert_called_once()
+                            summary = json.loads((out / "summary.json").read_text())
+                            self.assertEqual(summary["scenarios"]["typing"][0]["recording_analysis"], refreshed)
+                            analyse.reset_mock()
+                            hillclimb.build_bundle(platform, "label")
+                            analyse.assert_not_called()
 
     def test_an_unreadable_telemetry_file_is_a_cache_miss_not_a_crash(self):
         telemetry = self.folder / "main.gesture-telemetry.json"
@@ -743,6 +775,59 @@ class WindowRefusals(unittest.TestCase):
     def test_an_agentos_window_has_no_schedule_to_count_against(self):
         part = self.phone.window("pinch-zoom", "main", self.action, settle=0.1, scheduled=False)
         self.assertNotIn("touch_paths", part)
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg isn't installed, so the typing echo check can't run here")
+class TypingEcho(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hillclimb-test-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def clip(self, name, boxes):
+        draw = "".join(f",drawbox=x=iw*{x1}:y=ih*{y1}:w=iw*{x2 - x1}:h=ih*{y2 - y1}:color=black:t=fill" for x1, y1, x2, y2 in boxes)
+        path = self.folder / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=white:s=540x1200:r=10:d=0.5{draw}",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", str(path)], check=True)
+        return path
+
+    def test_field_echo_and_suggestions_are_timed_apart(self):
+        field_x1, field_y1, field_x2, field_y2 = hillclimb.TYPING_BOXES["android"]["field"]
+        rows_x1, rows_y1, rows_x2, rows_y2 = hillclimb.TYPING_BOXES["android"]["rows"]
+        glyph = (field_x1 + 0.01, field_y1 + 0.005, field_x1 + 0.08, field_y2 - 0.005)
+        row = (rows_x1 + 0.02, rows_y1 + 0.01, rows_x2 - 0.1, rows_y1 + 0.05)
+        parts = [self.clip("a", []), self.clip("b", [glyph]), self.clip("c", [glyph, row])]
+        listing = self.folder / "parts.txt"
+        listing.write_text("".join(f"file '{path}'\n" for path in parts))
+        video = self.folder / "video.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(video)], check=True)
+        field, rows = hillclimb.typing_regions(video, "android")
+        times = [index / 10 for index in range(len(field))]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.3}, {"kind": "tap", "rec_s": 1.4}]
+        found = hillclimb.typing_echo(inputs, times, field, rows, 1.5)
+        self.assertEqual(found["keystrokes"], [{"at_s": 0.3, "echo_ms": 200, "suggestions_ms": 700}])
+        self.assertEqual(found["echoes_seen"], "1 of 1")
+        self.assertNotIn("check", found)
+
+    def test_final_frame_is_included_but_the_next_input_boundary_is_exclusive(self):
+        times = [0.0, 0.3, 0.5]
+        field = [0, 0, hillclimb.TYPING_FIELD_POINTS]
+        rows = [0, 0, hillclimb.TYPING_ROWS_POINTS]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.3}]
+        for following in (None, {"kind": "tap", "rec_s": 0.5}, {"kind": "tap", "request_s": 0.5, "rec_s": 0.6}):
+            with self.subTest(following=following):
+                events = inputs + ([following] if following else [])
+                found = hillclimb.typing_echo(events, times, field, rows, 0.5)
+                expected = None if following else 200
+                self.assertEqual(found["keystrokes"], [{"at_s": 0.3, "echo_ms": expected, "suggestions_ms": expected}])
+
+    def test_keystrokes_the_field_box_never_shows_are_flagged(self):
+        times = [index / 10 for index in range(20)]
+        inputs = [{"kind": "keystroke received by the app", "rec_s": 0.2 + index * 0.3} for index in range(4)]
+        found = hillclimb.typing_echo(inputs, times, [0] * 20, [0] * 20, 2.0)
+        self.assertEqual(found["echoes_seen"], "0 of 4")
+        self.assertIn("field box", found["check"])
 
 
 class GesturePlacement(unittest.TestCase):
