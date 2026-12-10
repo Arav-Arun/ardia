@@ -349,7 +349,13 @@ minutes, and a flush after the app leaves the screen) runs it without React Nati
 - **Sync's writes to the phone's data.** Tabs a Mac sent and history a Mac removed go to an inbox file next to
   the sync state (`noBackupFilesDir/PhoneSync`), written whole and renamed into place, until the app applies
   them to its store (`sync.inbox()`, `sync.inboxApplied(ids)`, the `sync.inbox` event). Visits waiting to be
-  removed are left out of what sync reads, so they never go back to the Mac.
+  removed are left out of what sync reads, so they never go back to the Mac. On iPhone the inbox is read and
+  acknowledged on the module's queue, never the main thread, and remembers the last 1,000 applied keys as an ordered
+  set.
+- **Sync reads `browser.db` off the main thread.** Each iPhone cycle opens its own read-only connection inside one
+  `@concurrent` call (`PhoneBrowsingSource.read`), so the snapshot transaction never spans an `await`. The busy
+  timeout is 250 ms; a busy or locked database skips the pass without stalling sync, and the pass is tried again
+  after 2 s, up to three times.
 - **One SQLite engine for `browser.db`.** expo-sqlite bundles its own SQLite (`exsqlite3_*`) and the app's JS keeps
   `browser.db` open through it, so native code reads the file through that same engine: on iPhone
   `SQLiteEngine.expoSQLite` (sync's `PhoneBrowsingSource`, Spotlight and Shortcuts' `TabRecords`), on Android
@@ -7135,13 +7141,19 @@ active and resigns. Keys, the phrase's entropy and sealed bytes stay in Swift; o
   Support/Sync` (`sync.json`, `sync-state.nns`, `sync-journal.nns`, `sync-snapshot.nns`) and the `Ardia Sync Key`
   Keychain item, so a tester's phone keeps its device id and folder with no new connect.
 - **The phone's data.** `packages/phone/ios/PhoneSync` (a Swift package the Podfile links into the pod) reads
-  `Documents/SQLite/browser.db` read-only, one connection and one read transaction per cycle, with a busy timeout;
+  `Documents/SQLite/browser.db` off the main actor, with one connection and one read transaction per cycle;
   the same rules as Android (open web tabs, 30 newest per profile, visits by page and profile, a missing file is an
   empty phone, a newer `user_version` fails the cycle). When the `-wal` and `-shm` files are gone it opens
-  read-write with `query_only` on, since a read-only open can't start then. SyncService calls it on the main actor.
+  read-write with `query_only` on, since a read-only open can't start then. A busy or locked read skips the cycle
+  and schedules up to three retries. The reader copies pending history removals before opening the SQLite snapshot
+  so an acknowledgement during the read can't let a deleted visit back into sync.
 - **Sync's writes.** The inbox is `Application Support/PhoneSync/inbox.json` (excluded from backup), in Android's
   format and with its rules: replays add nothing, removals are merged and never dropped, an unreadable file is set
   aside, the next write refused and `inboxProblem` set.
+- **Telemetry.** The existing sync usage counters cover Android's Google Drive integration. iPhone's native
+  pending counts share the consent gate, but the sync host can run without React Native and has no reliable view of
+  Expo's Incognito session. Counting SQLite read outcomes would require a new privacy-state bridge. This change
+  adds no usage fields and verifies the retry and acknowledgement behavior in Swift tests.
 - **Waiting for the import.** While the SwiftUI app's `Browser.store` exists and `legacy.markImported()` hasn't
   written `Application Support/PhoneSync/legacy-imported.json`, the source refuses to read and no cycle runs, in
   the foreground or in the background task; status says it is waiting. `legacy.imported()` reads the marker.
