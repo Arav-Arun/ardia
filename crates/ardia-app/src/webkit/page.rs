@@ -1132,6 +1132,7 @@ mod mac {
             if let Some(tab) = self.ivars().tab.borrow().as_ref() {
                 crate::webkit::services::forget_frames(tab);
                 drop_capture_requests(tab);
+                crate::control_ops::challenge::navigated(tab);
             }
             committed(self, web);
             self.emit(WebKitEvent::Committed {
@@ -1876,11 +1877,20 @@ mod mac {
                 became
             }
 
+            #[unsafe(method(mouseDown:))]
+            fn mouse_down(&self, event: &NSEvent) {
+                note_person_input(self);
+                unsafe {
+                    let _: () = msg_send![super(self), mouseDown: event];
+                }
+            }
+
             #[unsafe(method(keyDown:))]
             fn key_down(&self, event: &NSEvent) {
                 if dialog_takes_key(self, event) {
                     return;
                 }
+                note_person_input(self);
                 let key = self as *const Self as usize;
                 let plain = event_is_plain_escape(event);
                 PLAIN_ESCAPE_PENDING.with(|pending| {
@@ -2098,6 +2108,12 @@ mod mac {
 
     fn with_page<R>(tab: &TabId, run: impl FnOnce(&Page) -> R) -> Option<R> {
         PAGES.with(|pages| pages.borrow().get(tab).map(run))
+    }
+
+    fn note_person_input(web: &WKWebView) {
+        if let Some((tab, sink)) = owner_of(web) {
+            sink(tab, crate::webkit::WebKitEvent::PersonInput);
+        }
     }
 
     pub fn owner_of(web: &WKWebView) -> Option<(TabId, crate::webkit::WebKitSink)> {

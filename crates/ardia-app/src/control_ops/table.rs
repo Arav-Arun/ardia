@@ -88,6 +88,8 @@ const AREAS: &[&[SocketMethod]] = &[
     super::favicons::METHODS,
     super::air_traffic::METHODS,
     super::files::METHODS,
+    super::handoff::METHODS,
+    super::challenge::METHODS,
     super::page_window_drag::METHODS,
     super::features::METHODS,
 ];

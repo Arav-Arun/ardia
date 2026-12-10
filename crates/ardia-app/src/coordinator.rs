@@ -350,6 +350,7 @@ pub struct Bridge {
     pub settings_data: crate::settings_data::SettingsData,
     pub settings_services: crate::settings_services::SettingsServices,
     pub program_control: crate::program_control::ProgramControlBook,
+    pub handoffs: crate::handoff::HandoffBook,
     pub cli_active_tab: crate::cli_active_tab::SentActive,
     pub control_gate: Arc<crate::control_doorbell::ControlGate>,
     pub prompts: PromptBook,
@@ -408,6 +409,7 @@ pub struct Bridge {
     pub menu_signature: Option<u64>,
     pub replace_notes: HashMap<TabId, ardia_ui::host::ReplaceNote>,
     pub pin_handoffs: crate::pin_handoff::Handoffs,
+    pub pin_moves: Vec<futures::channel::oneshot::Sender<()>>,
     pub tab_pictures: crate::tab_pictures::TabPictures,
     pub capture: crate::capture::Captures,
     pub webkit: crate::webkit::tabs::WebKitBook,
@@ -1309,7 +1311,7 @@ impl AppCoordinator {
         self.touched.lock().insert(window);
     }
 
-    fn note_store_update(&self, update: &Update) {
+    pub(crate) fn note_store_update(&self, update: &Update) {
         for &id in &update.changes.closed_cast_dialogs {
             if self.side.is_owner() {
                 self.close_cast_dialog(id);
@@ -1391,6 +1393,7 @@ impl AppCoordinator {
         }
         if update.changes.topics.intersects(Topics::TABS) {
             self.note_tabs_for_file_arms(&update.state);
+            self.end_closed_handoffs();
         }
         self.wake();
     }
@@ -6105,6 +6108,18 @@ impl UiHost for AppCoordinator {
 
     fn dismiss_control_pill(&self) {
         self.dismiss_control_pill_now();
+    }
+
+    fn answer_handoff(&self, tab: TabId, id: String, done: bool) {
+        self.answer_handoff_now(&tab, &id, done);
+    }
+
+    fn take_over_handoff(&self, tab: TabId, id: String) {
+        self.take_over_handoff_now(&tab, &id);
+    }
+
+    fn agent_holds(&self, tab_id: &TabId) -> bool {
+        self.agent_marks(tab_id)
     }
 
     fn focus_page(&self, tab_id: TabId) -> Option<bool> {
