@@ -90,13 +90,7 @@ impl FallbackBackdrop {
     }
 
     pub fn material(&self) -> Rgba {
-        let grey = ardia_theme::profile_theme::backdrop_under_grey(0.0, self.dark()) as f32;
-        Rgba {
-            r: grey,
-            g: grey,
-            b: grey,
-            a: 1.0,
-        }
+        self.spec.appearance.opaque_material()
     }
 
     pub fn overlay_opacity(&self) -> f32 {
@@ -486,8 +480,14 @@ mod tests {
             spec: clear_spec(BackdropAppearance::Light),
             ..dark
         };
-        assert!(dark.material().r < 0.3, "{:?}", dark.material());
-        assert!(light.material().r > 0.8, "{:?}", light.material());
+        assert_eq!(
+            dark.material(),
+            crate::primitives::theme_bridge::vibrancy_under(true)
+        );
+        assert_eq!(
+            light.material(),
+            crate::primitives::theme_bridge::vibrancy_under(false)
+        );
         assert!(close(dark.color_at([600.0, 380.0], SIZE), dark.material()));
         assert!(close(light.color_at([10.0, 10.0], SIZE), light.material()));
     }

@@ -78,6 +78,7 @@ mod macos {
         static DRAG_PASTEBOARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
         static PAGE_DROPS: Cell<usize> = const { Cell::new(0) };
         static PAGE_GESTURES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static TEST_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     }
 
     pub fn run() {
@@ -85,6 +86,11 @@ mod macos {
         let host_delegate: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
         unsafe {
             let _: () = msg_send![app, setDelegate: &*host_delegate];
+        }
+        if std::env::args().any(|arg| arg == "--fullscreen-backdrop") {
+            a_native_fullscreen_window_uses_an_opaque_backdrop();
+            a_hosted_window_updates_its_backdrop_on_fullscreen_notifications();
+            return;
         }
         if let Some(films) = std::env::args()
             .find_map(|arg| arg.strip_prefix(FILM_HIDDEN_ARG).map(|films| films == "on"))
@@ -124,6 +130,8 @@ mod macos {
         a_gesture_delivered_during_dispatch_is_dropped_without_deadlock();
         hosted_window_scales_and_fades_the_page_beneath();
         hosted_window_leaves_a_full_screen_page_to_its_window();
+        a_native_fullscreen_window_uses_an_opaque_backdrop();
+        a_hosted_window_updates_its_backdrop_on_fullscreen_notifications();
         a_full_screen_page_moved_to_another_window_moves_its_placeholder_registration();
         hosted_window_can_be_replaced_at_once();
         own_window_tears_down_with_its_glass();
@@ -3785,6 +3793,235 @@ mod macos {
         assert_eq!(draw(), [light], "the next frame pins the new side");
         drop(window);
         run_main_queue(0.2);
+    }
+
+    extern "C" fn fullscreen_test_style_mask(this: &AnyObject, _: Sel) -> usize {
+        let superclass = AnyClass::get(c"GPUITestFullscreenBackdropWindow")
+            .and_then(AnyClass::superclass)
+            .unwrap();
+        let mask: usize = unsafe { msg_send![super(this, superclass), styleMask] };
+        mask | (usize::from(TEST_FULLSCREEN.get()) << 14)
+    }
+
+    extern "C" fn hosted_fullscreen_test_style_mask(this: &AnyObject, _: Sel) -> usize {
+        let mask: usize = unsafe { msg_send![super(this, class!(NSWindow)), styleMask] };
+        mask | (usize::from(TEST_FULLSCREEN.get()) << 14)
+    }
+
+    fn a_hosted_window_updates_its_backdrop_on_fullscreen_notifications() {
+        let platform = MacPlatform::new_attached();
+        let mut subclass =
+            ClassBuilder::new(c"GPUITestHostedFullscreenBackdropWindow", class!(NSWindow)).unwrap();
+        unsafe {
+            subclass.add_method(
+                sel!(styleMask),
+                hosted_fullscreen_test_style_mask as extern "C" fn(_, Sel) -> usize,
+            );
+        }
+        let host = host_window(subclass.register());
+        let delegate: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
+        let content: *mut AnyObject = unsafe {
+            let _: () = msg_send![&*host, setDelegate: &*delegate];
+            msg_send![&*host, contentView]
+        };
+        let notify = |name: &CStr| unsafe {
+            let name = ns_string(name);
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, postNotificationName: &*name, object: &*host];
+        };
+        let blur_shown = || {
+            shown_classes(content)
+                .iter()
+                .any(|name| name == "GPUIBackdropBlurView")
+        };
+
+        TEST_FULLSCREEN.set(true);
+        let (window, _) = open_hosted(&platform, 97, &host, None);
+        window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
+        window.set_backdrop_layer(Some(BackdropLayerSpec::treatment(
+            BackdropAppearance::Light,
+            gpui::rgba(0xb25b6b5c),
+        )));
+        assert!(window.is_fullscreen());
+        assert!(!blur_shown(), "attaching in full screen hides the blur");
+
+        TEST_FULLSCREEN.set(false);
+        notify(c"NSWindowDidExitFullScreenNotification");
+        assert!(
+            blur_shown(),
+            "the host's exit restores the blur without a backdrop update"
+        );
+        TEST_FULLSCREEN.set(true);
+        notify(c"NSWindowDidEnterFullScreenNotification");
+        assert!(!blur_shown(), "the host's next entry hides the blur");
+        TEST_FULLSCREEN.set(false);
+        notify(c"NSWindowDidExitFullScreenNotification");
+        assert!(blur_shown(), "the host's next exit restores the blur");
+
+        drop(window);
+        run_main_queue(0.05);
+        notify(c"NSWindowDidExitFullScreenNotification");
+        assert!(
+            subviews(content)
+                .iter()
+                .all(|view| !class_name(*view).starts_with("GPUIBackdrop"))
+        );
+        let current_delegate: *mut AnyObject = unsafe { msg_send![&*host, delegate] };
+        assert!(ptr::eq(current_delegate, &*delegate));
+        println!("attached_macos: hosted full-screen backdrop check passed");
+    }
+
+    fn a_native_fullscreen_window_uses_an_opaque_backdrop() {
+        let platform = MacPlatform::new_attached();
+        let handle = WindowHandle::<Blank>::new(WindowId::from(96)).into();
+        let window = platform.open_window(handle, window_params(None)).unwrap();
+        let ns_window = gpui_ns_window(&*window);
+        window.set_background_appearance(WindowBackgroundAppearance::LiquidGlass);
+        window.set_keeps_key_appearance(true);
+        unsafe {
+            let mut subclass =
+                ClassBuilder::new(c"GPUITestFullscreenBackdropWindow", (*ns_window).class())
+                    .unwrap();
+            subclass.add_method(
+                sel!(styleMask),
+                fullscreen_test_style_mask as extern "C" fn(_, Sel) -> usize,
+            );
+            AnyObject::set_class(&*ns_window, subclass.register());
+        }
+
+        let sample = || {
+            let host: *mut AnyObject = unsafe { msg_send![ns_window, contentView] };
+            let blur_shown = shown_classes(host)
+                .iter()
+                .any(|name| name == "GPUIBackdropBlurView");
+            let overlay = subviews(host)
+                .into_iter()
+                .find(|view| class_name(*view) == "GPUIBackdropHostView")
+                .expect("the theme overlay");
+            unsafe {
+                let layer: *mut AnyObject = msg_send![overlay, layer];
+                let layers: *mut AnyObject = msg_send![layer, sublayers];
+                let backing: *mut AnyObject = msg_send![layers, objectAtIndex: 0usize];
+                let hidden: Bool = msg_send![backing, isHidden];
+                let color: *const objc2_core_graphics::CGColor =
+                    msg_send![backing, backgroundColor];
+                let fill = (!hidden.as_bool() && !color.is_null()).then(|| {
+                    let count = objc2_core_graphics::CGColor::number_of_components(Some(&*color));
+                    let components = objc2_core_graphics::CGColor::components(Some(&*color));
+                    std::slice::from_raw_parts(components, count)
+                        .iter()
+                        .map(|channel| (channel * 255.).round() as u8)
+                        .collect::<Vec<_>>()
+                });
+                (blur_shown, fill)
+            }
+        };
+        let notify = |selector: Sel| unsafe {
+            let responds: Bool = msg_send![ns_window, respondsToSelector: selector];
+            if responds.as_bool() {
+                let _: *mut AnyObject = msg_send![ns_window, performSelector: selector, withObject: ptr::null_mut::<AnyObject>()];
+            }
+        };
+        let mut observed = Vec::new();
+        for (name, spec, grey) in [
+            (
+                "Light preset",
+                BackdropLayerSpec::treatment(BackdropAppearance::Light, gpui::rgba(0xb25b6b5c)),
+                235,
+            ),
+            (
+                "Dark custom grain",
+                BackdropLayerSpec {
+                    grain_intensity: 0.4,
+                    grain_texture: gpui::GrainTexture::Grain,
+                    display_p3: false,
+                    ..BackdropLayerSpec::treatment(BackdropAppearance::Dark, gpui::rgba(0x4fb0795c))
+                },
+                41,
+            ),
+        ] {
+            window.set_backdrop_layer(Some(spec));
+            let windowed = sample();
+            notify(sel!(windowWillEnterFullScreen:));
+            window.set_backdrop_layer(Some(spec));
+            let entering = sample();
+            TEST_FULLSCREEN.set(true);
+            assert!(
+                window.is_fullscreen(),
+                "GPUI reads the native full-screen style"
+            );
+            notify(sel!(windowDidEnterFullScreen:));
+            let fullscreen = sample();
+            window.set_keeps_key_appearance(false);
+            let inactive = sample();
+            window.set_keeps_key_appearance(true);
+            notify(sel!(windowWillExitFullScreen:));
+            notify(sel!(windowDidFailToExitFullScreen:));
+            let failed_exit = sample();
+            notify(sel!(windowWillExitFullScreen:));
+            TEST_FULLSCREEN.set(false);
+            assert!(!window.is_fullscreen());
+            window.set_backdrop_layer(Some(spec));
+            let exiting = sample();
+            notify(sel!(windowDidExitFullScreen:));
+            let restored = sample();
+            notify(sel!(windowWillEnterFullScreen:));
+            notify(sel!(windowDidFailToEnterFullScreen:));
+            let failed_entry = sample();
+            notify(sel!(windowWillEnterFullScreen:));
+            notify(sel!(windowWillExitFullScreen:));
+            notify(sel!(windowDidExitFullScreen:));
+            let interrupted_entry = sample();
+            println!(
+                "{name}\nFull screen: blur {}, backing {:?}\nAfter exit: blur {}, backing {:?}",
+                if fullscreen.0 { "visible" } else { "hidden" },
+                fullscreen.1,
+                if restored.0 { "visible" } else { "hidden" },
+                restored.1
+            );
+            observed.push((
+                grey,
+                windowed,
+                entering,
+                fullscreen,
+                inactive,
+                failed_exit,
+                exiting,
+                restored,
+                failed_entry,
+                interrupted_entry,
+            ));
+        }
+        for (
+            grey,
+            windowed,
+            entering,
+            fullscreen,
+            inactive,
+            failed_exit,
+            exiting,
+            restored,
+            failed_entry,
+            interrupted_entry,
+        ) in observed
+        {
+            assert!(
+                !fullscreen.0,
+                "full screen must hide the behind-window blur"
+            );
+            assert_eq!(
+                fullscreen.1.as_deref(),
+                Some([grey, grey, grey, 255].as_slice())
+            );
+            assert_eq!(entering, fullscreen);
+            assert_eq!(inactive, fullscreen);
+            assert_eq!(failed_exit, fullscreen);
+            assert_eq!(exiting, fullscreen);
+            assert_eq!(windowed, (true, None));
+            assert_eq!(restored, windowed);
+            assert_eq!(failed_entry, windowed);
+            assert_eq!(interrupted_entry, windowed);
+        }
     }
 
     fn an_unfocused_dark_window_hides_what_is_behind_it() {

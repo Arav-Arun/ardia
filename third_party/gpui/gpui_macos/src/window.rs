@@ -472,6 +472,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_fail_to_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowWillExitFullScreen:),
             window_will_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -732,6 +736,7 @@ pub(crate) struct MacWindowState {
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
+    is_entering_fullscreen: bool,
     is_exiting_fullscreen: bool,
     pub(crate) simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
@@ -1201,6 +1206,10 @@ impl MacWindowState {
             .contains(NSWindowStyleMask::FullScreen)
     }
 
+    fn uses_fullscreen_backdrop(&self) -> bool {
+        self.is_entering_fullscreen || self.is_exiting_fullscreen || self.is_fullscreen()
+    }
+
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
         // If the window is in native fullscreen, simple fullscreen would conflict
         // with AppKit's own fullscreen handling, so ignore the request.
@@ -1494,6 +1503,7 @@ impl MacWindow {
                 first_mouse: false,
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
+                is_entering_fullscreen: false,
                 is_exiting_fullscreen: false,
                 simple_fullscreen_state: None,
                 move_tab_to_new_window_callback: None,
@@ -2666,14 +2676,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_fullscreen(&self) -> bool {
-        let this = self.0.lock();
-        let window = this.native_window;
-
-        unsafe {
-            (&*window.cast::<NSWindow>())
-                .styleMask()
-                .contains(NSWindowStyleMask::FullScreen)
-        }
+        self.0.lock().is_fullscreen()
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -3600,7 +3603,7 @@ fn restore_visual_effects(
 }
 
 fn update_backdrop(window_state: &Mutex<MacWindowState>) {
-    let (host, backdrop, spec, gradients, scale_factor, is_key, keeps_key) = {
+    let (host, backdrop, spec, gradients, scale_factor, is_key, keeps_key, fullscreen) = {
         let mut lock = window_state.lock();
         let liquid = lock.background_appearance == WindowBackgroundAppearance::LiquidGlass;
         let backdrop = lock.backdrop.take();
@@ -3613,13 +3616,21 @@ fn update_backdrop(window_state: &Mutex<MacWindowState>) {
             f64::from(lock.scale_factor()),
             backdrop_looks_key_window(window),
             key_appearance::forces(window),
+            lock.uses_fullscreen_backdrop(),
         )
     };
     let backdrop = match host {
         Some(host) => {
             let mut backdrop = backdrop.unwrap_or_else(|| backdrop::Backdrop::new(&host));
             backdrop.set_keeps_key(keeps_key);
-            backdrop.update(&host, spec.as_ref(), &gradients, scale_factor, is_key);
+            backdrop.update(
+                &host,
+                spec.as_ref(),
+                &gradients,
+                scale_factor,
+                is_key,
+                fullscreen,
+            );
             Some(backdrop)
         }
         None => {
@@ -3632,6 +3643,18 @@ fn update_backdrop(window_state: &Mutex<MacWindowState>) {
     let stale = std::mem::replace(&mut window_state.lock().backdrop, backdrop);
     if let Some(stale) = stale {
         stale.remove();
+    }
+}
+
+fn sync_fullscreen_backdrop(window_state: &Mutex<MacWindowState>) {
+    let needs_update = {
+        let lock = window_state.lock();
+        lock.backdrop
+            .as_ref()
+            .is_some_and(|backdrop| backdrop.is_fullscreen() != lock.uses_fullscreen_backdrop())
+    };
+    if needs_update {
+        update_backdrop(window_state);
     }
 }
 
@@ -4443,18 +4466,30 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
+    lock.is_entering_fullscreen = true;
     lock.is_exiting_fullscreen = false;
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
+    drop(lock);
+    sync_fullscreen_backdrop(&window_state);
+}
+
+extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.lock().is_entering_fullscreen = false;
+    sync_fullscreen_backdrop(&window_state);
 }
 
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    lock.is_entering_fullscreen = false;
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
+    drop(lock);
+    sync_fullscreen_backdrop(&window_state);
 }
 
 extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4463,6 +4498,8 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
     lock.is_exiting_fullscreen = true;
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
+    drop(lock);
+    sync_fullscreen_backdrop(&window_state);
 }
 
 extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4473,6 +4510,8 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
         lock.apply_fullscreen_titlebar_opacity();
     }
     lock.restore_traffic_light();
+    drop(lock);
+    sync_fullscreen_backdrop(&window_state);
 }
 
 extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4480,11 +4519,14 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     // WINDOW_STATE_IVAR with an Rc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    lock.is_entering_fullscreen = false;
     lock.is_exiting_fullscreen = false;
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
+    drop(lock);
+    sync_fullscreen_backdrop(&window_state);
 }
 
 pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {
