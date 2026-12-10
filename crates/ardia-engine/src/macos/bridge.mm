@@ -6,6 +6,7 @@
 
 #import "ArdiaCore.h"
 #import "answers.h"
+#import "code_range.h"
 #import "bridge.h"
 #import "pip/ACPiPHost.h"
 #import "capture/ACCapture.h"
@@ -3491,9 +3492,9 @@ struct OwnPanel {
 };
 
 bool FromChromium() {
-  for (NSString *frame in NSThread.callStackSymbols)
-    if ([frame containsString:@"Chromium Framework"]) return true;
-  return false;
+  static ardia_code_range::CodeRange chromium;
+  if (!chromium.end) chromium = ardia_code_range::TextOfImageHolding((__bridge const void *)WindowClass());
+  return ardia_code_range::AnyAddressIn(chromium, NSThread.callStackReturnAddresses);
 }
 
 uint64_t ParentIdent(NSWindow *parent) {
@@ -3523,9 +3524,9 @@ void ReturnPicks(NSSavePanel *panel, NSArray<NSURL *> *picks) {
 
 bool Answered(NSSavePanel *panel, NSWindow *parent, NSModalResponse *response) {
   if (gOwnPanels > 0 || !parent || !Hosted()) return false;
+  if ([panel isKindOfClass:NSOpenPanel.class]) return false;
   const uint64_t window = ParentIdent(parent);
   if (!window || !FromChromium()) return false;
-  if ([panel isKindOfClass:NSOpenPanel.class]) return false;
   NSArray<NSString *> *paths = ardia_answers::ChosenPaths(Answer(@{
     @"question" : @"armedFilePanel",
     @"window" : @(window),
