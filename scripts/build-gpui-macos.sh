@@ -439,6 +439,18 @@ if [[ $dry -eq 0 && -n "$arch" ]]; then
     has_arch_slice "$framework/Chromium Framework" "$arch" || fail "$framework has no $arch slice: pass the $engine_cpu engine"
   fi
 fi
+if [[ $dry -eq 0 ]]; then
+  if command -v node >/dev/null; then
+    premain_status=0
+    node "$repo/scripts/release/gpui-premain-dylibs.mjs" "$binary" || premain_status=$?
+    [[ $premain_status -ne 1 ]] ||
+      fail "$binary loads a library from outside the OS before main(), which stalls a cold launch (scripts/release/gpui-premain-dylibs.mjs)"
+    [[ $premain_status -eq 0 ]] ||
+      printf 'build-gpui-macos: warning: the pre-main library check could not read %s (exit %s)\n' "$binary" "$premain_status" >&2
+  else
+    printf 'build-gpui-macos: warning: no node, so the pre-main library check (scripts/release/gpui-premain-dylibs.mjs) was skipped\n' >&2
+  fi
+fi
 
 cleanup() {
   [[ $dry -eq 1 ]] && return 0
