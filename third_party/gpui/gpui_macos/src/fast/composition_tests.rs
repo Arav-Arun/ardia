@@ -153,6 +153,7 @@ fn handed(following: bool) -> HandedWindowMove {
         pointer: NSPoint::new(400., 300.),
         origin: NSPoint::new(100., 50.),
         following,
+        travelled: false,
     }
 }
 
@@ -165,7 +166,22 @@ fn a_window_move_macos_declines_with_the_button_held_is_followed_from_the_press(
     assert!(!native_move_declined(&handed(true), 7, true));
     assert_eq!(
         handed(true).origin_at(NSPoint::new(484., 277.)),
-        NSPoint::new(184., 27.)
+        Some(NSPoint::new(184., 27.))
+    );
+}
+
+#[test]
+fn a_double_click_wobble_never_moves_a_followed_window() {
+    let mut followed = handed(true);
+    assert_eq!(followed.origin_at(NSPoint::new(402., 301.)), None);
+    assert_eq!(followed.origin_at(NSPoint::new(400., 303.)), None);
+    assert_eq!(
+        followed.origin_at(NSPoint::new(404., 300.)),
+        Some(NSPoint::new(104., 50.))
+    );
+    assert_eq!(
+        followed.origin_at(NSPoint::new(401., 300.)),
+        Some(NSPoint::new(101., 50.))
     );
 }
 

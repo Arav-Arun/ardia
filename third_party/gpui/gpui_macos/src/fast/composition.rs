@@ -679,20 +679,26 @@ fn window_move_follows_press(current: NSEventType) -> bool {
     current == NSEventType::LeftMouseDragged
 }
 
+const WINDOW_MOVE_SLOP: f64 = 3.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HandedWindowMove {
     serial: u64,
     pointer: NSPoint,
     origin: NSPoint,
     following: bool,
+    travelled: bool,
 }
 
 impl HandedWindowMove {
-    fn origin_at(&self, pointer: NSPoint) -> NSPoint {
-        NSPoint::new(
-            self.origin.x + pointer.x - self.pointer.x,
-            self.origin.y + pointer.y - self.pointer.y,
-        )
+    fn origin_at(&mut self, pointer: NSPoint) -> Option<NSPoint> {
+        let dx = pointer.x - self.pointer.x;
+        let dy = pointer.y - self.pointer.y;
+        if !self.travelled && dx.hypot(dy) <= WINDOW_MOVE_SLOP {
+            return None;
+        }
+        self.travelled = true;
+        Some(NSPoint::new(self.origin.x + dx, self.origin.y + dy))
     }
 }
 
@@ -735,12 +741,20 @@ unsafe fn screen_point_of(window: Id, event: Id) -> NSPoint {
 
 fn follow_pointer(state: &Rc<Mutex<MacWindowState>>) {
     let (window, next) = {
-        let state = state.lock();
-        let Some(handed) = state.handed_window_move.filter(|handed| handed.following) else {
+        let mut state = state.lock();
+        let window = state.native_window;
+        let Some(handed) = state
+            .handed_window_move
+            .as_mut()
+            .filter(|handed| handed.following)
+        else {
             return;
         };
         let pointer: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
-        (state.native_window, handed.origin_at(pointer))
+        let Some(next) = handed.origin_at(pointer) else {
+            return;
+        };
+        (window, next)
     };
     unsafe {
         let frame: NSRect = msg_send![window, frame];
@@ -842,6 +856,7 @@ pub(crate) fn start_window_move(
                 pointer,
                 origin,
                 following: false,
+                travelled: false,
             });
             state.window_move_serial
         };
