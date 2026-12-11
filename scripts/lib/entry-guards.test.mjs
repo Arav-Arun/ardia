@@ -20,6 +20,7 @@ const GUARDED = [
   "scripts/benchmarks/desktop/bench-sweep.mjs",
   "scripts/benchmarks/desktop/speedometer.mjs",
   "scripts/release/preflight.mjs",
+  "scripts/release/artifact-entry-fetch.mjs",
   "scripts/lint-pipefail-readers.mjs",
   "scripts/engine/upstream-pins.mjs",
   "scripts/lib/instance.mjs",
