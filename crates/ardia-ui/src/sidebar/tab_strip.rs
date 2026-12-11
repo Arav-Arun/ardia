@@ -209,14 +209,44 @@ fn selected_shape(
     band: Option<Hsla>,
     container: Option<row_look::ContainerMark>,
 ) -> AnyElement {
+    selected_chip_shape(c.p, width, band, container)
+}
+
+pub(crate) fn selected_chip_shape(
+    p: &crate::look::Palette,
+    width: f32,
+    band: Option<Hsla>,
+    container: Option<row_look::ContainerMark>,
+) -> AnyElement {
     SelectedShape {
-        p: *c.p,
+        p: *p,
         width,
         band,
         container,
         floating: floating(),
     }
     .into_any_element()
+}
+
+pub(crate) fn chip_shell(id: gpui::ElementId, width: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .relative()
+        .w(px(width))
+        .h(px(STRIP_HEIGHT))
+}
+
+pub(crate) fn chip_title(title: SharedString, ink: Hsla, width: f32) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .ml(px(CHIP_LABEL_GAP))
+        .child(fade_label(title, ink, 12.).fade_width(title_fade(width)))
+}
+
+pub(crate) fn chip_compact(active: bool, width: f32) -> bool {
+    !active && width < TITLE_MIN_CHIP
 }
 
 fn active_container_wash(c: &Chrome) -> Option<row_look::ContainerMark> {
@@ -420,7 +450,16 @@ fn item_row(
     hoverable: bool,
     inset: Option<f32>,
 ) -> gpui::Stateful<gpui::Div> {
-    let p = *c.p;
+    chip_row(c.p, id, hoverable, inset)
+}
+
+pub(crate) fn chip_row(
+    p: &crate::look::Palette,
+    id: SharedString,
+    hoverable: bool,
+    inset: Option<f32>,
+) -> gpui::Stateful<gpui::Div> {
+    let p = *p;
     div()
         .id(id)
         .absolute()
@@ -1186,6 +1225,38 @@ fn strip_still() -> bool {
     crate::sidebar::motion_clock::still()
 }
 
+pub(crate) fn speaker_badge_symbol(muted: bool, color: Hsla) -> AnyElement {
+    crate::primitives::icons::symbol_icon(
+        if muted {
+            "speaker.slash.fill"
+        } else {
+            "speaker.wave.2.fill"
+        },
+        if muted {
+            Icon::SpeakerSlash
+        } else {
+            Icon::Speaker
+        },
+        7.,
+        color,
+    )
+    .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0)
+    .into_any_element()
+}
+
+pub(crate) fn speaker_badge_disc(tint: Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .right(px(-AUDIO_BADGE_OVERHANG))
+        .bottom(px(-AUDIO_BADGE_OVERHANG))
+        .size(px(AUDIO_BADGE))
+        .rounded(px(AUDIO_BADGE / 2.0))
+        .bg(tint)
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
 fn favicon_speaker_badge(
     c: &Chrome,
     tab: &Tab,
@@ -1193,23 +1264,7 @@ fn favicon_speaker_badge(
     speaker_frame: crate::sidebar::tab_badge_motion::SpeakerFrame,
     sound: bool,
 ) -> AnyElement {
-    let badge_symbol = |muted: bool| {
-        crate::primitives::icons::symbol_icon(
-            if muted {
-                "speaker.slash.fill"
-            } else {
-                "speaker.wave.2.fill"
-            },
-            if muted {
-                Icon::SpeakerSlash
-            } else {
-                Icon::Speaker
-            },
-            7.,
-            c.p.text_tab,
-        )
-        .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0)
-    };
+    let badge_symbol = |muted: bool| speaker_badge_symbol(muted, c.p.text_tab);
     let glyph = div()
         .relative()
         .size(px(AUDIO_BADGE - 2.0))
@@ -1261,16 +1316,7 @@ fn favicon_speaker_badge(
         })
         .into_any_element()
     } else {
-        div()
-            .absolute()
-            .right(px(-AUDIO_BADGE_OVERHANG))
-            .bottom(px(-AUDIO_BADGE_OVERHANG))
-            .size(px(AUDIO_BADGE))
-            .rounded(px(AUDIO_BADGE / 2.0))
-            .bg(hsla(c.look.theme.window_tint[0]))
-            .flex()
-            .items_center()
-            .justify_center()
+        speaker_badge_disc(hsla(c.look.theme.window_tint[0]))
             .opacity(speaker_frame.presence)
             .scale(speaker_frame.scale())
             .child(glyph)
@@ -1286,7 +1332,7 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     let surface = c.surface();
     let c = if active { &surface } else { c };
     let p = *c.p;
-    let compact = !active && tuck.is_none() && width < TITLE_MIN_CHIP;
+    let compact = tuck.is_none() && chip_compact(active, width);
     let closable = active || tuck.is_some() || width >= CLOSE_MIN_CHIP;
     let band = if active && !floating() {
         site_band(c, tab)
@@ -1434,24 +1480,17 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     })
     .when(!compact && !renaming, |this| {
         this.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .ml(px(CHIP_LABEL_GAP))
-                .debug_selector({
-                    let id = tab.id.clone();
-                    move || format!("strip-title:{id}")
-                })
-                .child(
-                    fade_label(
-                        crate::sidebar::strip_modes::short_title(&c.window.id, &tab.id)
-                            .map(SharedString::from)
-                            .unwrap_or_else(|| tab_title(tab)),
-                        ink,
-                        12.,
-                    )
-                    .fade_width(title_fade(width)),
-                ),
+            chip_title(
+                crate::sidebar::strip_modes::short_title(&c.window.id, &tab.id)
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| tab_title(tab)),
+                ink,
+                width,
+            )
+            .debug_selector({
+                let id = tab.id.clone();
+                move || format!("strip-title:{id}")
+            }),
         )
     })
     .when(closing, |this| {
@@ -1520,16 +1559,11 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     });
     let paint_active = active
         && !crate::sidebar::active_indicator::strip_gliding_to(c.window.id.as_str(), &tab.id);
-    div()
-        .id(row_id("strip", tab.id.as_str()))
+    chip_shell(row_id("strip", tab.id.as_str()), width)
         .debug_selector({
             let id = tab.id.clone();
             move || format!("strip-tab:{id}")
         })
-        .flex_none()
-        .relative()
-        .w(px(width))
-        .h(px(STRIP_HEIGHT))
         .when(paint_active, |this| {
             this.child(selected_shape(c, width, band, surface_wash))
         })
@@ -2299,7 +2333,11 @@ fn strip_glass_ring(c: &Chrome, tab: &Tab, outline: bool) -> Vec<AnyElement> {
     let setting = c.state.settings.shown_selected_top_app();
     let theme = icon_theme(c, tab);
     let look = glass_ring(
-        glass_selection(top_app_look(selected_tile_look(theme, c), setting, c.p)),
+        glass_selection(top_app_look(
+            selected_tile_look(theme, c.look),
+            setting,
+            c.p,
+        )),
         theme,
     );
     let radius = pinned_face_radius();
