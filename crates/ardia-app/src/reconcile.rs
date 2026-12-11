@@ -819,6 +819,19 @@ impl AppCoordinator {
         }
     }
 
+    fn forget_page_views(&self, engine_tab: EngineTabId) {
+        if let Some(side) = self.side() {
+            let (view, devtools) = {
+                let mut side = side.borrow_mut();
+                (
+                    side.views.remove(&engine_tab),
+                    side.devtools.remove(&engine_tab),
+                )
+            };
+            drop((view, devtools));
+        }
+    }
+
     fn adopt_moved_tabs(&self, state: &BrowserState, engine: &Arc<dyn BrowserEngine>) {
         let moved: Vec<(TabId, EngineTabId, WindowId)> = {
             let bridge = self.bridge.lock();
@@ -840,6 +853,7 @@ impl AppCoordinator {
             match engine.adopt_tab(engine_window, engine_tab) {
                 Ok(Adoption::Adopted) => {
                     self.bridge.lock().tab_homes.insert(tab, target);
+                    self.forget_page_views(engine_tab);
                 }
                 Ok(Adoption::Busy) => self.mark_dirty(),
                 Ok(Adoption::Refused) | Err(_) => {
@@ -2929,16 +2943,7 @@ impl AppCoordinator {
         if let Some(engine_tab) = engine_tab {
             self.cancel_scroll_for_engine_tab(engine_tab);
             self.drop_tab_held_prompts(engine_tab);
-            if let Some(side) = self.side() {
-                let (view, devtools) = {
-                    let mut side = side.borrow_mut();
-                    (
-                        side.views.remove(&engine_tab),
-                        side.devtools.remove(&engine_tab),
-                    )
-                };
-                drop((view, devtools));
-            }
+            self.forget_page_views(engine_tab);
         }
         if engine_tab.is_some() {
             self.end_upload_arms_for_unbound_tab(tab);
@@ -4719,6 +4724,8 @@ mod tests {
         hold_creates: bool,
         held_creates: Mutex<Vec<Done>>,
         next_tab: AtomicUsize,
+        next_view: AtomicUsize,
+        speaks_v2: AtomicBool,
         sink: Mutex<Option<Sink>>,
     }
 
@@ -4730,6 +4737,9 @@ mod tests {
         }
         fn has_host_calls(&self) -> bool {
             true
+        }
+        fn speaks_v2(&self) -> bool {
+            self.0.speaks_v2.load(Ordering::Relaxed)
         }
         fn host_call(&self, verb: &str, args: &Value, _window: u64, done: Done) {
             self.0.calls.lock().push((verb.to_owned(), args.clone()));
@@ -4745,6 +4755,9 @@ mod tests {
                     Some(error) => json!({ "error": error }),
                     None => json!({ "ok": true }),
                 },
+                "tab.op" if args["op"] == "nativeView" => json!({
+                    "handle": (self.0.next_view.fetch_add(1, Ordering::Relaxed) + 4096).to_string()
+                }),
                 _ => json!({ "ok": true }),
             };
             done(Ok(reply));
@@ -4785,6 +4798,8 @@ mod tests {
                 hold_creates,
                 held_creates: Mutex::new(Vec::new()),
                 next_tab: AtomicUsize::new(0),
+                next_view: AtomicUsize::new(0),
+                speaks_v2: AtomicBool::new(false),
                 sink: Mutex::new(None),
             });
             #[allow(clippy::arc_with_non_send_sync)]
@@ -5929,6 +5944,77 @@ mod tests {
                 Some("https://picked.test/".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn a_tab_moved_to_another_window_asks_for_its_page_view_again() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        h.transport.speaks_v2.store(true, Ordering::Relaxed);
+        h.pump_all();
+        let view_asks = |h: &SlotApp| {
+            h.transport
+                .calls
+                .lock()
+                .iter()
+                .filter(|(verb, args)| verb == "tab.op" && args["op"] == "nativeView")
+                .count()
+        };
+        let first = h
+            .app
+            .tab_views(&h.tab)
+            .and_then(|views| views.page_view)
+            .expect("the tab hands out its page view");
+        let asked = view_asks(&h);
+        assert_eq!(
+            h.app.tab_views(&h.tab).and_then(|views| views.page_view),
+            Some(first),
+            "the page view is cached while the tab stays"
+        );
+        assert_eq!(view_asks(&h), asked);
+        let other = h
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("a second window");
+        h.app.attach_app_window(
+            &other,
+            NativeWindowHandle(0x80 as *mut std::ffi::c_void),
+            h.frame,
+        );
+        h.app
+            .dispatch_action(Action::MoveTab {
+                tab: h.tab.clone(),
+                window: other.clone(),
+                index: 0,
+            })
+            .unwrap();
+        h.pump_all();
+        assert_eq!(
+            h.app
+                .store()
+                .snapshot()
+                .tab(h.tab.as_str())
+                .map(|t| t.window_id.clone()),
+            Some(other)
+        );
+        let moved = h
+            .app
+            .tab_views(&h.tab)
+            .and_then(|views| views.page_view)
+            .expect("the moved tab hands out its page view");
+        assert_eq!(
+            view_asks(&h),
+            asked + 1,
+            "the engine may have given the moved tab a new Browser, so its view is asked for again"
+        );
+        assert_ne!(moved, first);
     }
 
     #[test]
