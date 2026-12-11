@@ -180,11 +180,11 @@ class PageViewModule : Module() {
 
         AsyncFunction("endFind") { pageId: String -> PhonePages.require(pageId).endFind() }.runOnQueue(Queues.MAIN)
 
-        AsyncFunction("setPageZoom") { pageId: String, zoom: Double ->
-            PhonePages.require(pageId).run {
-                setPageZoom(zoom)
-                state.value.pageZoom
-            }
+        AsyncFunction("setPageZoom") { pageId: String, zoom: Double, url: String?, generation: Long? ->
+            val page = PhonePages.require(pageId)
+            if (!page.state.value.matchesNavigation(url, generation)) return@AsyncFunction null
+            page.setPageZoom(zoom)
+            page.state.value.pageZoom
         }.runOnQueue(Queues.MAIN)
 
         AsyncFunction("zoomIn") { pageId: String ->

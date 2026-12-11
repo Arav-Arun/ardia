@@ -18,7 +18,7 @@ import { listenToPages, openPageInBackground, pageHandle, pageIsFullscreen, page
 import { closeTabById, currentTabs, openNewTab, useTabs } from "../tabs/store";
 import { isSyncableUrl, type BrowserTab } from "../tabs/tabModels";
 import { findTab } from "../tabs/tabsState";
-import { blockersToast, searchQuery, translationAsks, translationUrl, type NightShadeMode } from "./pageMenu";
+import { blockersToast, nextZoomLevel, searchQuery, translationAsks, translationUrl, type NightShadeMode } from "./pageMenu";
 import { backLayer, pressPlan, type PressAction, type Request } from "./pagePrompts";
 import { downloadCancelledElsewhere, downloadDropped, downloadFinished, downloadRetryRequested, downloadsProgressed, downloadStarted, watchDownloadSlot } from "./pageDownloads";
 import { onboardingBack } from "../onboarding/store";
@@ -60,7 +60,7 @@ const hostOf = (url: string | null) => (url ? display(url).host || null : null);
 
 type MenuOpening = { id: number; tabId: string; host: string | null; isPrivate: boolean };
 type MenuDocument = { opening: number; tabId: string; url: string };
-type AfterMenu = MenuDocument & { run: () => void; sameDocument: boolean };
+type AfterMenu = MenuDocument & { run: () => void; sameDocument: boolean; waitForDismissal: boolean };
 
 let openings = 0;
 let opening: MenuOpening | null = null;
@@ -223,14 +223,14 @@ export function pageMenuHidden(token: number | null = null) {
 
 export const pageMenuHostGone = (token: number | null) => pageMenuHidden(token ?? opening?.id ?? null);
 
-export function afterPageMenu(run: () => void, { sameDocument = true }: { sameDocument?: boolean } = {}) {
+export function afterPageMenu(run: () => void, { sameDocument = true, waitForDismissal = false }: { sameDocument?: boolean; waitForDismissal?: boolean } = {}) {
+  if (afterMenu) return;
   const document = currentDocument();
   if (!pageUi().menuOpen || !document) {
-    afterMenu = null;
     run();
     return;
   }
-  afterMenu = { ...document, run, sameDocument };
+  afterMenu = { ...document, run, sameDocument, waitForDismissal };
   closePageMenu();
 }
 
@@ -252,7 +252,7 @@ export function pageMenuPresentation({ phase, token }: MenuPresentation) {
   }
   if (phase === "disappear") {
     if (isCurrentShowing(token)) markFindPhase("menuGone");
-    pageMenuHidden(token);
+    if (!afterMenu?.waitForDismissal) pageMenuHidden(token);
     return;
   }
   pageMenuHidden(token);
@@ -393,7 +393,7 @@ function countSiteSettingsOpened() {
 
 export function openSiteSettings() {
   if (!pageUi().menuOpen) return;
-  usePageUi.setState({ menuPage: "siteSettings" });
+  usePageUi.setState((ui) => ({ menuPage: "siteSettings", siteSettingsOpening: ui.siteSettingsOpening + 1 }));
   countSiteSettingsOpened();
   quietly(refreshSitePermissions);
   quietly(refreshSettings);
@@ -403,7 +403,17 @@ export const openDockedSiteSettings = () => showPageMenu(true);
 
 export const closeMenuSubpage = () => usePageUi.setState({ menuPage: "main" });
 
+export function closeMenuSubpageFromNative(token: number) {
+  if (isCurrentShowing(token) && siteSettingsInMenu()) closeMenuSubpage();
+}
+
 export const siteSettingsInMenu = (ui: { menuOpen: boolean; menuPage: string } = pageUi()) => ui.menuOpen && ui.menuPage === "siteSettings";
+
+export function openAllSiteSettings(token: number, siteOpening: number) {
+  const ui = pageUi();
+  if (opening?.id !== token || !siteSettingsInMenu(ui) || ui.siteSettingsOpening !== siteOpening) return;
+  afterPageMenu(() => openSettingsPage({ page: "siteSettings" }), { sameDocument: false, waitForDismissal: true });
+}
 
 export function openSiteSettingsRoute(route: SettingsRoute) {
   closePageMenu();
@@ -638,40 +648,59 @@ export function nightShadeDefaultChanged() {
   void readMenuSite(url, host, tab.isPrivate).then(publishSite, () => undefined);
 }
 
-const pageZoomOf = (id: string) => usePages.getState().navigation[id]?.pageZoom ?? 1;
-
-const zoomQueues = new Map<string, Promise<number | null>>();
+const zoomQueues = new Map<string, { url: string; generation: number; result: Promise<number | null> }>();
 const zoomsReadBack = new WeakMap<object, number>();
 
-const pageState = (id: string): object | undefined => usePages.getState().navigation[id];
-
-function knownZoom(id: string): number {
-  const state = pageState(id);
-  return (state && zoomsReadBack.get(state)) ?? pageZoomOf(id);
-}
-
-function zoomed(run: (id: string) => Promise<number>) {
+function zoomed(levelFor: (zoom: number) => number | undefined) {
   const id = selectedId();
   if (!id) return;
+  const navigation = usePages.getState().navigation[id];
+  const url = navigation?.url;
+  if (!url || !isSyncableUrl(url)) return;
+  const generation = navigation.navigationGeneration;
+  if (generation === undefined) return;
   const counted = siteChangeCounter("site_settings_zoom_changed");
-  const step = (zoomQueues.get(id) ?? Promise.resolve(null)).then(async (previous) => {
-    const state = pageState(id);
-    const before = previous ?? knownZoom(id);
-    const after = await run(id);
-    if (state && pageState(id) === state) zoomsReadBack.set(state, after);
+  const queued = zoomQueues.get(id);
+  const step = (queued?.result ?? Promise.resolve(null)).then(async (previous) => {
+    const state = usePages.getState().navigation[id];
+    if (selectedId() !== id || state?.url !== url || state.navigationGeneration !== generation) return null;
+    const queuedZoom = queued?.url === url && queued.generation === generation ? previous : null;
+    const before = queuedZoom ?? zoomsReadBack.get(state) ?? state.pageZoom;
+    const level = levelFor(before);
+    if (level === undefined) return before;
+    const after = await pages.setPageZoom(id, level, url, generation);
+    if (after === null) return null;
+    if (usePages.getState().navigation[id] === state) zoomsReadBack.set(state, after);
     if (Math.abs(after - before) > 0.001) counted();
     return after;
   });
-  const settledStep = step.catch(() => null);
-  zoomQueues.set(id, settledStep);
-  void settledStep.then(() => {
-    if (zoomQueues.get(id) === settledStep) zoomQueues.delete(id);
+  const pending = { url, generation, result: step.catch(() => null) };
+  zoomQueues.set(id, pending);
+  void pending.result.then(() => {
+    if (zoomQueues.get(id) === pending) zoomQueues.delete(id);
   });
 }
 
-export const zoomOut = () => zoomed((id) => pages.zoomOut(id));
-export const zoomIn = () => zoomed((id) => pages.zoomIn(id));
-export const resetZoom = () => zoomed((id) => pages.setPageZoom(id, 1));
+export function siteSettingsZoomContext(tabId: string, siteOpening: number, navigation: { url: string | null; navigationGeneration?: number } | undefined): string | null {
+  return navigation?.url && navigation.navigationGeneration !== undefined ? `${tabId}:${siteOpening}:${navigation.navigationGeneration}:${navigation.url}` : null;
+}
+
+function zoomSiteSettings(context: string | null, levelFor: (zoom: number) => number | undefined) {
+  const id = selectedId();
+  const ui = pageUi();
+  if (!id || opening?.tabId !== id || !siteSettingsInMenu(ui) || !context) return;
+  if (context !== siteSettingsZoomContext(id, ui.siteSettingsOpening, usePages.getState().navigation[id])) return;
+  zoomed(levelFor);
+}
+
+export function stepSiteZoom(direction: -1 | 1, context: string) {
+  const levels = pageUi().zoomLevels;
+  zoomSiteSettings(context, (zoom) => nextZoomLevel(zoom, levels, direction));
+}
+
+export const resetSiteZoom = (context: string | null) => zoomSiteSettings(context, () => 1);
+export const zoomOut = () => zoomed((zoom) => nextZoomLevel(zoom, pageUi().zoomLevels, -1));
+export const zoomIn = () => zoomed((zoom) => nextZoomLevel(zoom, pageUi().zoomLevels, 1));
 
 export function setDesktopSite(on: boolean) {
   const counted = siteChangeCounter("site_settings_desktop_site_changed");
@@ -966,7 +995,9 @@ usePages.subscribe((pagesNow, pagesBefore) => {
   if (!id) return;
   const navigation = pagesNow.navigation[id];
   const before = pagesBefore.navigation[id];
-  if (!navigation || navigation === before || navigation.isLoading) return;
+  if (!navigation || navigation === before) return;
+  if (siteSettingsInMenu() && navigation.url !== before?.url) closeMenuSubpage();
+  if (navigation.isLoading) return;
   followOpenMenuHost();
   preparePageMenu();
   if (!before || before.isLoading || before.url !== navigation.url) prepareSearch();

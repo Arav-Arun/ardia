@@ -46,6 +46,7 @@ On iPhone, missing on Android:
 | The page loading line in the address capsule is driven natively from the web view, so it starts and finishes on time while JavaScript is busy | the same line is drawn on the UI thread, but its start and finish reach it through the JS thread's page state, so under JS load they can land late |
 | Grid tiles zoom open into the page and the page zooms back into its tile | the grid cuts to the page and back (`tabSwitchCuts()`), like the Android stack |
 | Grid tiles reorder by dragging, and drag out to other apps as links | grid order follows tab position, with no drag; long press opens the menu |
+| Page menu system switches, adjustable Page Zoom stepper, and Site Settings pushed inside the sheet ([#8608](https://github.com/ardia-browser/ardia/issues/8608)) | drawn switches and separate zoom buttons, with Site Settings swapping in place |
 
 On Android, missing on iPhone:
 
