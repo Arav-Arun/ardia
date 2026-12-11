@@ -106,10 +106,16 @@ impl V3Env for StoreEnv {
 #[derive(Default)]
 struct Recorded {
     ops: Mutex<Vec<UiOp>>,
+    hold_mounts: AtomicBool,
+    held_mount: AtomicBool,
 }
 
 impl UiSink for Recorded {
     fn send(&self, op: UiOp) {
+        while self.hold_mounts.load(Ordering::Acquire) {
+            self.held_mount.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.ops.lock().push(op);
     }
 }
@@ -117,6 +123,19 @@ impl UiSink for Recorded {
 impl Recorded {
     fn take(&self) -> Vec<UiOp> {
         std::mem::take(&mut *self.ops.lock())
+    }
+
+    fn hold_mounts(&self) -> HeldMounts<'_> {
+        self.hold_mounts.store(true, Ordering::Release);
+        HeldMounts(self)
+    }
+}
+
+struct HeldMounts<'a>(&'a Recorded);
+
+impl Drop for HeldMounts<'_> {
+    fn drop(&mut self) {
+        self.0.hold_mounts.store(false, Ordering::Release);
     }
 }
 
@@ -363,7 +382,9 @@ fn your_own_plugin_gets_a_row_one_switch_grants_what_it_declares_and_remove_take
         texts.contains(&super::grants::PRIVATE_WINDOWS_LINE),
         "{texts:?}"
     );
+    let before = world.env.changed.load(Ordering::Acquire);
     route.turn_on("notes", &off.access_hash);
+    world.wait_for_changes(before + 1);
     assert_eq!(world.wait_for_storage("notes", "started"), json!(true));
     let ctx = world.manager.running("notes").expect("it runs");
     assert!(
@@ -383,6 +404,47 @@ fn your_own_plugin_gets_a_row_one_switch_grants_what_it_declares_and_remove_take
     assert!(route.detail("notes").is_none());
     assert!(route.user_plugins().is_empty());
     assert_eq!(world.manager.shutdown(), 0);
+}
+
+#[test]
+fn turning_on_from_settings_reports_running_only_once_the_start_settles_not_when_main_runs() {
+    let world = World::new();
+    world.plugin(
+        "notes",
+        manifest("notes", json!({ "privateWindows": true })),
+        &[(
+            "main.ts",
+            r#"import { set } from "ardia/storage"; set("started", true);"#,
+        )],
+    );
+    let route = super::settings_route::Route {
+        v3: Some(&world.manager),
+    };
+    let off = route.detail("notes").expect("a page for your own plugin");
+    let held = world.sink.hold_mounts();
+    let before = world.env.changed.load(Ordering::Acquire);
+    route.turn_on("notes", &off.access_hash);
+    assert_eq!(world.wait_for_storage("notes", "started"), json!(true));
+    let deadline = Instant::now() + WAIT;
+    while !world.sink.held_mount.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the start never mounted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        world.manager.running("notes").is_none(),
+        "main has run but the start is still mounting"
+    );
+    assert!(!world.manager.settled());
+    assert!(route.detail("notes").is_some_and(|mid| !mid.active));
+    drop(held);
+    world.wait_for_changes(before + 1);
+    assert!(world.manager.running("notes").is_some());
+    assert!(
+        route
+            .detail("notes")
+            .is_some_and(|on| on.enabled && on.active)
+    );
+    assert_eq!(world.manager.shutdown(), 1);
 }
 
 #[test]
