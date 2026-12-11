@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ardia_shell::HostModule;
 use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
 use ardia_ui::plugins::model::{PluginPrograms, PluginRemoval, ProgramsStatus, RemovalIdentity};
+use sha2::{Digest, Sha256};
 
 use super::super::host::{self, PluginCtx};
 use super::super::manifest::ManifestV3;
@@ -543,25 +544,44 @@ impl Manager {
     }
 
     pub fn user_removal_identity(&self, id: &str) -> Option<RemovalIdentity> {
-        let detail = self.user_detail(id).filter(|detail| detail.removable)?;
         let hash = self
             .manifest(id)
             .map(|manifest| manifest.capability_hash())
             .unwrap_or_default();
+        self.user_removal_identity_with(id, &hash)
+    }
+
+    fn user_removal_identity_on_disk(&self, id: &str) -> Option<RemovalIdentity> {
+        let dir = self.folder(id)?;
+        let hash = super::super::discovery::load(&dir, id)
+            .and_then(Result::ok)
+            .map(|manifest| manifest.capability_hash())
+            .unwrap_or_default();
+        self.user_removal_identity_with(id, &hash)
+    }
+
+    fn user_removal_identity_with(&self, id: &str, hash: &str) -> Option<RemovalIdentity> {
+        let detail = self.user_detail(id).filter(|detail| detail.removable)?;
+        let written = self
+            .folder(id)
+            .and_then(|dir| super::super::discovery::read_manifest_text(&dir))
+            .map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
+            .unwrap_or_default();
         Some(RemovalIdentity {
             official: false,
-            folder_id: format!("v3:user:{}:{hash}", detail.name),
+            folder_id: format!("v3:user:{}:{hash}:{written}", detail.name),
         })
     }
 
     pub fn remove_confirmed_user(&self, id: &str, confirmed: &RemovalIdentity) -> PluginRemoval {
-        if self.user_removal_identity(id).as_ref() != Some(confirmed) {
+        let _serial = self.lifecycle.lock();
+        if self.user_removal_identity_on_disk(id).as_ref() != Some(confirmed) {
             return PluginRemoval {
                 removed: false,
                 reason: Some("It changed while you were deciding. Try again.".into()),
             };
         }
-        match self.uninstall(id) {
+        match self.uninstall_locked(id) {
             Ok(()) => PluginRemoval {
                 removed: true,
                 reason: None,
