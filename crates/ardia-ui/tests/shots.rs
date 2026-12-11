@@ -2184,6 +2184,88 @@ mod mac {
         eprintln!("wrote {}", path.display());
     }
 
+    fn shoot_adaptive_dark_mode_in_site_controls() {
+        use ardia_ui::site::SitePanel;
+        use ardia_ui::site::model::SiteBlocker;
+        for (look, sites) in [
+            ("light", serde_json::json!({})),
+            ("dark", serde_json::json!({})),
+            (
+                "dark-on-for-site",
+                serde_json::json!({"news.example": true}),
+            ),
+        ] {
+            let mut tab = None;
+            let mut shot = Shot::open(|host, window| {
+                host.dispatch(Action::UpdateSettings {
+                    patch: SettingsPatch::new()
+                        .set("appearance", if look == "light" { "light" } else { "dark" })
+                        .set("adaptiveDarkModeSites", sites.clone()),
+                    from_sync: false,
+                });
+                tab = host
+                    .store()
+                    .dispatch(Action::NewTab {
+                        window: window.clone(),
+                        tab: NewTab {
+                            url: Some("https://news.example/story".into()),
+                            ..NewTab::default()
+                        },
+                    })
+                    .expect("a new tab")
+                    .tab;
+            });
+            let tab = tab.expect("the news tab");
+            shot.act(Action::UpdatePage {
+                tab: tab.clone(),
+                update: ardia_state::actions::PageUpdate {
+                    title: Some("A story".into()),
+                    ..Default::default()
+                },
+            });
+            shot.host.set_site_panel(
+                tab,
+                SitePanel {
+                    blocker: Some(SiteBlocker {
+                        enabled: true,
+                        allowed: false,
+                    }),
+                    ..SitePanel::default()
+                },
+            );
+            shot.act(Action::SetPopover {
+                window: shot.window.clone(),
+                popover: Some(ardia_state::windows::Popover::SiteControls),
+            });
+            save_around(
+                &mut shot,
+                &format!("site-adaptive-dark-{look}"),
+                &["site-controls"],
+            );
+        }
+    }
+
+    fn shoot_adaptive_dark_mode_in_appearance_settings() {
+        for dark in [false, true] {
+            let mut shot = settings_shot("en", ardia_ui::settings::rows::Pane::Appearance);
+            shot.act(Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("appearance", if dark { "dark" } else { "light" })
+                    .set("adaptiveDarkMode", dark),
+                from_sync: false,
+            });
+            shot.save(
+                if dark {
+                    "settings-appearance-adaptive-dark-dark"
+                } else {
+                    "settings-appearance-adaptive-dark-light"
+                },
+                0,
+                560,
+            );
+        }
+    }
+
     fn shoot_automatic_picture_in_picture_in_site_controls() {
         use ardia_ui::site::SitePanel;
         use ardia_ui::site::model::{AUTO_PIP, SiteBlocker, SiteSettings};
@@ -2865,6 +2947,14 @@ mod mac {
             ),
             ("sidebar-media-card", shoot_the_sidebar_media_card),
             ("bulk-sleep-menus", shoot_bulk_sleep_tab_menus),
+            (
+                "adaptive-dark-site-controls",
+                shoot_adaptive_dark_mode_in_site_controls,
+            ),
+            (
+                "adaptive-dark-settings",
+                shoot_adaptive_dark_mode_in_appearance_settings,
+            ),
         ];
         if let Ok(only) = std::env::var("ARDIA_SHOT_ONLY") {
             for &(name, film) in films {

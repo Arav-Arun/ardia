@@ -3,6 +3,7 @@
 mod macros;
 
 pub mod actions;
+pub mod adaptive_dark;
 pub mod air_traffic;
 pub mod arrangement;
 pub mod auto_clean_up;

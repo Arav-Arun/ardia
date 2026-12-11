@@ -4,6 +4,7 @@
 )]
 
 pub mod acted_full_screen;
+pub mod adaptive_dark;
 pub mod adopt;
 pub mod app_commands;
 pub mod app_icon_choice;

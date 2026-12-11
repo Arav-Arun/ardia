@@ -724,6 +724,13 @@ impl AppCoordinator {
             "findNext" | "findPrevious" => tab.is_some_and(|t| !t.live.find.query.is_empty()),
             "togglePageEngine" => tab
                 .is_some_and(|t| ardia_state::engines::switchable_engine(&state.settings, &t.url)),
+            "toggleAdaptiveDarkModeForSite" => tab.is_some_and(|t| {
+                ardia_ui::site::model::adaptive_dark_offered(
+                    state,
+                    t,
+                    state.app_dark(self.system_dark()),
+                )
+            }),
             _ => true,
         }
     }

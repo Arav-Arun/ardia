@@ -990,6 +990,9 @@ pub const ROWS: &[Row] = &[
     row("appearance.theme", Appearance, "Look", "Theme", CardChoice("appearance", MODES))
         .says("Incognito windows are always dark.")
         .keys("appearance dark mode light mode dark light automatic night system"),
+    row("appearance.adaptiveDarkMode", Appearance, "Look", "Adaptive Dark Mode", Toggle("adaptiveDarkMode"))
+        .explains("Adapts light websites to dark when Ardia is in dark mode. Sites with their own dark mode or that ask to stay light stay untouched.")
+        .keys("adaptive dark mode dark websites dark pages force dark dark reader night mode invert darken web content safari color scheme"),
     row("appearance.interfaceStyle", Appearance, "Look", "Interface style", CardChoice("interfaceStyle", STYLES))
         .says("Glass uses Liquid Glass. Classic is flat, like Dia.")
         .keys("liquid glass glass classic flat translucent transparency glow frosted")
