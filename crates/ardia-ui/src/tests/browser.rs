@@ -949,6 +949,131 @@ fn tab_layouts_swap_and_top_strip_hides_cleanly(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_calendar_alert_sits_beside_the_tile_then_in_the_page_corner_once_the_sidebar_hides(
+    cx: &mut TestAppContext,
+) {
+    use crate::live::{CalendarEvent, CalendarView};
+
+    let browser = Browser::open_with(cx, |host| {
+        host.dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("addressBar", "sidebar"),
+            from_sync: false,
+        });
+        host.stage(|data| {
+            data.calendar = Some(std::sync::Arc::new(CalendarView {
+                alert: Some(CalendarEvent {
+                    occurrence: "appointment".into(),
+                    title: "Appointment".into(),
+                    ..CalendarEvent::default()
+                }),
+                ..CalendarView::default()
+            }));
+        });
+    });
+    let page = browser.active();
+    let calendar = browser.new_tab(cx, "https://calendar.google.com/calendar/u/0/r");
+    browser.act(
+        cx,
+        Action::PinTabs {
+            tabs: vec![calendar.clone()],
+            pin: Some(ardia_state::model::TabPin::TILE),
+        },
+    );
+    browser.act(cx, Action::ActivateTab { tab: page.clone() });
+    assert_eq!(browser.active(), page);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::live::views::ALERT_APPEAR_MS + 1,
+        ));
+    browser.redraw(cx);
+    browser.redraw(cx);
+
+    let sidebar = browser.bounds(cx, "sidebar").expect("docked sidebar");
+    let tile_selector: &'static str =
+        Box::leak(format!("tile:{}", calendar.as_str()).into_boxed_str());
+    let tile = browser.bounds(cx, tile_selector).expect("calendar tile");
+    let docked = browser.bounds(cx, "meeting-alert").expect("calendar alert");
+    assert_eq!(
+        docked.left() - sidebar.right(),
+        px(crate::sidebar::hover_card::GAP)
+    );
+    let above_tile = tile.top() - docked.top();
+    assert!(
+        above_tile > px(0.) && above_tile <= px(4.),
+        "{above_tile:?}"
+    );
+
+    motion_clock::step_by_hand();
+    browser.act(
+        cx,
+        Action::ToggleSidebar {
+            window: browser.window.clone(),
+        },
+    );
+    browser.redraw(cx);
+    motion_clock::advance(std::time::Duration::from_secs(2));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    browser.redraw(cx);
+    browser.redraw(cx);
+    motion_clock::run_freely();
+    assert!(browser.bounds(cx, "sidebar").is_none());
+
+    let content = browser.bounds(cx, "content-card").expect("page card");
+    let alert = browser.bounds(cx, "meeting-alert").expect("calendar alert");
+    let close = browser
+        .bounds(cx, "meeting-alert-ignore")
+        .expect("ignore button");
+    let view = browser
+        .bounds(cx, "meeting-alert-view")
+        .expect("view event button");
+    assert_eq!(alert.top() - content.top(), px(8.));
+    assert_eq!(content.right() - alert.right(), px(8.));
+    assert_eq!(close.top() - alert.top(), px(8.));
+    assert_eq!(alert.right() - close.right(), px(8.));
+    assert_eq!(alert.right() - view.right(), px(12.));
+    assert_eq!(alert.bottom() - view.bottom(), px(12.));
+
+    browser.click(cx, "meeting-alert-view");
+    assert_eq!(browser.active(), calendar);
+}
+
+#[gpui::test]
+fn with_top_tabs_and_no_calendar_tile_the_alert_sits_below_the_toolbar_in_the_page_corner(
+    cx: &mut TestAppContext,
+) {
+    use crate::live::{CalendarEvent, CalendarView};
+
+    let browser = Browser::open_with(cx, |host| {
+        host.stage(|data| {
+            data.calendar = Some(std::sync::Arc::new(CalendarView {
+                alert: Some(CalendarEvent {
+                    occurrence: "standup".into(),
+                    title: "Standup".into(),
+                    ..CalendarEvent::default()
+                }),
+                ..CalendarView::default()
+            }));
+        });
+    });
+    browser.keys(cx, "shift-cmd-s");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::live::views::ALERT_APPEAR_MS + 1,
+        ));
+    browser.redraw(cx);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "tab-strip").is_some());
+    assert!(browser.bounds(cx, "sidebar").is_none());
+
+    let content = browser.bounds(cx, "content-card").expect("page card");
+    let toolbar = browser.bounds(cx, "toolbar").expect("toolbar");
+    let alert = browser.bounds(cx, "meeting-alert").expect("calendar alert");
+    assert_eq!(alert.top() - toolbar.bottom(), px(8.));
+    assert_eq!(content.right() - alert.right(), px(8.));
+}
+
+#[gpui::test]
 #[cfg(target_os = "macos")]
 fn switching_profiles_repaints_the_backdrop_and_the_tabs(cx: &mut TestAppContext) {
     let b = H::open(cx);
