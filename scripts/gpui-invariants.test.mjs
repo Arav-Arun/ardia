@@ -367,6 +367,103 @@ test("sidebar and toolbar rows reserve width or clip horizontal overflow", () =>
   assert.deepEqual(violations, []);
 });
 
+const opaqueWhite = new RegExp(String.raw`^(?:(?:::)?gpui::)?(?:(?:Hsla::)?white\(\)|rgb\(\s*0x[fF]{6}\s*\)|rgba\(\s*0x[fF]{8}\s*\))(?:\.into\(\))?$`);
+const surfaceCalls = /\.(?:bg|attach|set_background)\s*\(/g;
+const rustLiterals = /\bb?r(#*)"[\s\S]*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\\n])'/g;
+const letHeads = /\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]*)?=(?![=>])/g;
+const assignments = /(?<![\w.:])(\w+)\s*=(?![=>])/g;
+
+const maskLiterals = (code) => code.replace(rustLiterals, (token) => token.replace(/[^\n]/g, " "));
+
+function topLevelArgs(call) {
+  const args = [];
+  let depth = 0;
+  let from = 1;
+  for (let at = 1; at < call.length - 1; at++) {
+    if ("([{".includes(call[at])) depth++;
+    else if (")]}".includes(call[at])) depth--;
+    else if (call[at] === "," && depth === 0) {
+      args.push(call.slice(from, at).trim());
+      from = at + 1;
+    }
+  }
+  args.push(call.slice(from, call.length - 1).trim());
+  return args;
+}
+
+function valueAt(code, from) {
+  let depth = 0;
+  for (let at = from; at < code.length; at++) {
+    if ("([{".includes(code[at])) depth++;
+    else if (")]}".includes(code[at]) && --depth < 0) return code.slice(from, at).trim();
+    else if (code[at] === ";" && depth === 0) return code.slice(from, at).trim();
+  }
+  return code.slice(from).trim();
+}
+
+function unthemedSurfaces(source) {
+  const code = maskLiterals(production(source));
+  const heads = [...code.matchAll(letHeads)].map((match) => ({ match, end: match.index + match[0].length }));
+  const insideHead = (at) => heads.some(({ match, end }) => match.index <= at && at < end);
+  const events = [
+    ...heads.map(({ match, end }) => ({ at: match.index, kind: "let", name: match[1], value: valueAt(code, end) })),
+    ...[...code.matchAll(assignments)].filter((match) => !insideHead(match.index))
+      .map((match) => ({ at: match.index, kind: "assign", name: match[1], value: valueAt(code, match.index + match[0].length) })),
+    ...[...code.matchAll(surfaceCalls)].map((match) => ({
+      at: match.index,
+      kind: "call",
+      args: topLevelArgs(expressionAt(code, match.index + match[0].length - 1)),
+    })),
+    ...[...code.matchAll(/[{}]/g)].map((match) => ({ at: match.index, kind: match[0] })),
+  ].sort((a, b) => a.at - b.at);
+  const scopes = [new Map()];
+  const holder = (name) => scopes.findLast((scope) => scope.has(name));
+  const isWhite = (value) => opaqueWhite.test(value) || holder(value)?.get(value) === true;
+  return events.flatMap((event) => {
+    if (event.kind === "{") scopes.push(new Map());
+    else if (event.kind === "}" && scopes.length > 1) scopes.pop();
+    else if (event.kind === "let") scopes.at(-1).set(event.name, isWhite(event.value));
+    else if (event.kind === "assign") {
+      const scope = holder(event.name);
+      const white = isWhite(event.value);
+      if (scope && (white || scope === scopes.at(-1))) scope.set(event.name, white);
+    }
+    else if (event.kind === "call" && event.args.some(isWhite)) return [code.slice(0, event.at).split("\n").length];
+    return [];
+  });
+}
+
+test("popover and panel surfaces paint the theme, never a hard-coded white", () => {
+  const filesToCheck = [...rust(`${ui}/popovers`), `${ui}/window/browser_window.rs`];
+  const violations = filesToCheck.flatMap((path) => unthemedSurfaces(read(path)).map((line) => `${path}:${line}`));
+  assert.deepEqual(violations, []);
+});
+
+test("hard-coded white surfaces are caught however they reach the paint call", () => {
+  assert.deepEqual(unthemedSurfaces("div().size_full().bg(gpui::white()).children(body)"), [1]);
+  assert.deepEqual(unthemedSurfaces("div()\n    .bg(\n        white(),\n    )"), [2]);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgb(0xFFFFFF))\ndiv().bg(gpui::rgba(0xffffffff))"), [1, 2]);
+  assert.deepEqual(unthemedSurfaces("natives.attach(&slot, false, handle, gpui::white(), window, cx)"), [1]);
+  assert.deepEqual(unthemedSurfaces("let background = gpui::white();\nnatives\n    .attach(&slot, false, handle, background, window, cx)"), [3]);
+  assert.deepEqual(unthemedSurfaces("let fill: Hsla = white();\nview.set_background(fill, cx);"), [2]);
+  assert.deepEqual(unthemedSurfaces("div().bg(Hsla::white())\ndiv().bg(gpui::Hsla::white().into())\nview.set_background(rgb(0xffffff).into(), cx);"), [1, 2, 3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(Hsla::white().opacity(0.15))"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgba(0xFFFFFF))\ndiv().bg(rgb(0xffffff))\ndiv().bg(rgba(0xFFFFFFFF))"), [2, 3]);
+  assert.deepEqual(unthemedSurfaces("let bg = gpui::white();\n{\n    let bg = p.card;\n    view.set_background(bg, cx);\n}\nview.set_background(bg, cx);"), [6]);
+  assert.deepEqual(unthemedSurfaces("let sample = r#\"div().bg(gpui::white())\"#;\nlet note = \"natives.attach(&s, false, h, gpui::white(), w, cx)\";\ndiv().bg(p.card)"), []);
+  assert.deepEqual(unthemedSurfaces("fn f() {\n    let bg = gpui::white();\n    let brace = '}';\n    let text = \"x\ny\";\n    view.set_background(bg, cx);\n}"), [6]);
+  assert.deepEqual(unthemedSurfaces("let mut bg = gpui::white();\nbg = p.card;\nview.set_background(bg, cx);"), []);
+  assert.deepEqual(unthemedSurfaces("let mut bg = p.card;\nif a == b {\n    bg = gpui::white();\n}\nview.set_background(bg, cx);"), [5]);
+  assert.deepEqual(unthemedSurfaces("let mut bg = gpui::white();\nif dark {\n    bg = p.card;\n}\nview.set_background(bg, cx);"), [5]);
+  assert.deepEqual(unthemedSurfaces("fn a() { let background = p.card; natives.attach(&t, false, h, background, w, cx); }\nfn b() { let background = gpui::white(); }\nfn c() { let background = p.card; natives.attach(&t, false, h, background, w, cx); }"), []);
+  assert.deepEqual(unthemedSurfaces("let background = gpui::white();\nlet background = p.card;\nview.set_background(background, cx);"), []);
+  assert.deepEqual(unthemedSurfaces("let body = {\n    let background = gpui::white();\n    natives.attach(&t, false, h, background, w, cx)\n};\nview.set_background(background, cx);"), [3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(p.card)\nnatives.attach(&slot, false, handle, self.look.p.card, window, cx)"), []);
+  assert.deepEqual(unthemedSurfaces("Icon::new(glyph).color(if active { gpui::white() } else { p.icon })"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgba(0xFFFFFF14))\ndiv().bg(blend(gpui::white(), p.card))"), []);
+  assert.deepEqual(unthemedSurfaces("// div().bg(gpui::white())\n#[cfg(test)]\nmod tests {\n    fn t() { div().bg(gpui::white()); }\n}"), []);
+});
+
 const releaseSmoke = ".claude/skills/release/scripts";
 const shell = (line) => line.replace(/(?:^|\s)#.*$/, "");
 const scriptFiles = () => [
