@@ -1428,6 +1428,18 @@ impl AppCoordinator {
         for link in due {
             link(self, &opened);
         }
+        if self.link_batches.lock().decided() {
+            self.effect(ShellEffect::WindowsRanOut);
+        }
+    }
+
+    pub(crate) fn hold_quit_for_undecided_links(&self) -> bool {
+        self.link_batches.lock().hold_quit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn links_wait_on_hooks(&self) -> bool {
+        self.link_batches.lock().undecided()
     }
 
     pub fn start(&self) {
@@ -2672,6 +2684,7 @@ impl AppCoordinator {
         batch: Batch,
         front_incognito: Option<crate::links::FrontIncognito>,
     ) -> bool {
+        self.link_batches.lock().arrived();
         let state = self.store.snapshot();
         let scripted =
             state.settings.allow_javascript_from_apple_events && crate::links::runs_javascript(url);
