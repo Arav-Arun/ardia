@@ -1426,7 +1426,6 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(scope["crates"], ["ardia-app"])
         self.assertFalse(scope["full"])
         self.assertFalse(scope["desktop"])
-        self.assertFalse(scope["bundle"])
         self.assertFalse(scope["macos_visual"])
         self.assertFalse(scope["macos_attached"])
 
@@ -1578,7 +1577,6 @@ class ScopeTest(unittest.TestCase):
 
     def test_packaging_and_full_matrix(self):
         scope = self.plan("crates/ardia-app/resources/logo.icns")
-        self.assertTrue(scope["bundle"])
         self.assertTrue(scope["desktop"])
         helper = self.plan("scripts/ci/rustup.sh")
         self.assertTrue(helper["full"])
@@ -1587,7 +1585,6 @@ class ScopeTest(unittest.TestCase):
         for scope in (self.plan("Cargo.lock"), self.plan(full=True)):
             self.assertEqual(len(scope["crates"]), 3)
             self.assertTrue(scope["full"])
-            self.assertTrue(scope["bundle"])
             self.assertTrue(scope["desktop"])
             self.assertTrue(scope["macos_attached"])
 

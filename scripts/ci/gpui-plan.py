@@ -22,21 +22,6 @@ FULL = (
     "scripts/gpui-checks.sh",
     "scripts/lib/runtime-shaders.sh",
 )
-BUNDLE = (
-    "Cargo.toml",
-    "Cargo.lock",
-    "*/Cargo.toml",
-    "*/Cargo.lock",
-    "third_party/gpui/*",
-    "scripts/build-gpui-macos*",
-    "scripts/lib/releases.sh",
-    "scripts/release/gpui-*",
-    "resources/*",
-    "*/resources/*",
-    "*/icons/*",
-    "*.icns",
-    "*.xcassets/*",
-)
 MAC_ONLY = (
     "crates/ardia-app/swift/*",
     "crates/ardia-app/tests/macos_integration/*",
@@ -99,7 +84,6 @@ def plan(packages, paths, full=False):
         selected = reverse_closure(packages, touched)
     names = sorted(packages[path]["name"] for path in selected)
     is_full = selected == set(packages)
-    bundle = full or any(matches(path, BUNDLE) for path in paths)
     desktop = full or not paths or not all(mac_only(path) for path in paths)
     macos_attached = full or not paths or any(
         matches(path, FULL) or path.startswith("third_party/gpui/") for path in paths
@@ -116,7 +100,6 @@ def plan(packages, paths, full=False):
         "crates_csv": ",".join(packages[path]["name"] for path in sorted(selected) if path.startswith("crates/")),
         "full": is_full,
         "desktop": desktop,
-        "bundle": bundle,
         "macos_visual": "ardia-ui" in names,
         "macos_attached": macos_attached,
     }

@@ -195,6 +195,26 @@ test("gpui.yml skips its Blacksmith macOS jobs on a draft unless it's labelled f
   assert.match(text, /if \[ "\$NEED_MACOS" = true \]; then\n {12}\[ "\$MACOS_RESULT" = success \]/, "GPUI crates still requires macOS whenever the plan runs it");
 });
 
+test("gpui.yml uploads a dmg of every ready pull request's macOS bundle and GPUI crates requires it", () => {
+  const text = workflow("gpui.yml");
+  const bundle = text.match(/^  bundle:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
+  assert.ok(bundle, "gpui.yml has a bundle job");
+  assert.match(bundle, /^    if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && needs\.plan\.outputs\.macos == 'true' \}\}$/m, "the bundle runs for every non-draft change, a macOS-only one too");
+  assert.match(bundle, /hdiutil create -quiet -volname "\$volume" -srcfolder "\$RUNNER_TEMP\/gpui-app\/Ardia\.app" -srcfolder "\$readme" -ov -format UDZO "\$DMG"/);
+  assert.match(bundle, /^          volume="Ardia-PR-\$PR"$/m);
+  assert.match(bundle, /^          built=\$\(git rev-parse HEAD\)\n/m, "the README names the merge commit the checkout built, not only the head");
+  assert.match(bundle, /^          Ardia Dev for pull request \$PR: built from \$built, its head$/m);
+  assert.match(bundle, /^            "\/Volumes\/\$volume\/Ardia\.app\/Contents\/MacOS\/ardia" --data-dir ~\/ardia-pr-\$PR --mock-engine$/m, "the dmg says how to start the mock-engine build on a scratch folder, the only way it starts");
+  assert.match(bundle, /^            gh run download \$GITHUB_RUN_ID -R \$GITHUB_REPOSITORY -n \$ARTIFACT$/m);
+  assert.match(bundle, /^            cat "\$readme"$/m, "the job summary repeats the dmg's README");
+  assert.match(bundle, /^          hdiutil verify -quiet "\$DMG"$/m, "a corrupt dmg fails the job instead of being uploaded");
+  assert.match(bundle, /^          name: Ardia-\$\{\{ github\.event\.pull_request\.head\.sha \}\}-macos-dmg$/m);
+  assert.match(bundle, /^          if-no-files-found: error\n          overwrite: true\n          compression-level: 0\n          retention-days: 14$/m, "a re-run replaces the first attempt's dmg instead of failing on its name");
+  assert.equal(bundle.match(/^      - (?:name: Package the app as a dmg\n {8})?if: github\.event_name == 'pull_request'$/gm)?.length, 2, "only a pull request packages and uploads the dmg");
+  assert.match(text, /if \[ "\$NEED_MACOS" = true \]; then\n {12}\[ "\$MACOS_RESULT" = success \][^\n]*\n {12}\[ "\$BUNDLE_RESULT" = success \]/, "GPUI crates requires the bundle whenever macOS runs");
+  assert.doesNotMatch(text, /outputs\.bundle|NEED_BUNDLE/);
+});
+
 test("gpui.yml splits GPUI Linux into shards that share one build, save main's cache once and gate GPUI crates", () => {
   const text = workflow("gpui.yml");
   const linux = text.match(/^  linux:\n((?: {4}[^\n]*\n|\n)+)/m)?.[1];
