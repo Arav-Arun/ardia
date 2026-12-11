@@ -4483,6 +4483,15 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .detach();
 }
 
+fn traffic_light_request_without_frame<P: deferred_presents::Pending>(
+    requests: &traffic_lights::TrafficLightRequests,
+    presents: &deferred_presents::DeferredPresents<P, native_views::Layout>,
+) -> Option<traffic_lights::TrafficLightRequest> {
+    let request = requests.pending()?;
+    let frame_owned = presents.holds_layout(|layout| layout.traffic_light == Some(request));
+    (!frame_owned).then_some(request)
+}
+
 fn schedule_traffic_light_layout(window_state: &Rc<Mutex<MacWindowState>>) {
     let (executor, closed) = {
         let mut lock = window_state.lock();
@@ -4499,10 +4508,12 @@ fn schedule_traffic_light_layout(window_state: &Rc<Mutex<MacWindowState>>) {
                 if let Some(state) = weak_state.upgrade() {
                     let mut lock = state.lock();
                     lock.pending_traffic_light_layout = false;
-                    if let Some(request) = lock.traffic_light_requests.pending() {
-                        lock.apply_traffic_light_request(request);
-                    } else {
-                        lock.move_traffic_light();
+                    match traffic_light_request_without_frame(
+                        &lock.traffic_light_requests,
+                        &lock.deferred_presents,
+                    ) {
+                        Some(request) => lock.apply_traffic_light_request(request),
+                        None => lock.move_traffic_light(),
                     }
                 }
             });
