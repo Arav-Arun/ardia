@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_theme::layout::panel;
 use ardia_theme::tokens::concentric;
 use gpui::{
@@ -110,7 +111,7 @@ impl TooltipView {
     }
 
     pub fn with_glass_raw(text: SharedString, dark: bool, glass: bool, glass_tint: Hsla) -> Self {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let (fill, color) = native_tooltip_colors(dark);
         let wait = tooltip_reveal_after(LAST_TOOLTIP_SHOWN.with(Cell::get), now);
         TooltipView {
@@ -130,14 +131,14 @@ impl TooltipView {
 impl Drop for TooltipView {
     fn drop(&mut self) {
         if self.was_shown {
-            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(Instant::now())));
+            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(motion_clock::now())));
         }
     }
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let shown = now >= self.reveal_at;
         if shown {
             self.was_shown = true;
@@ -150,16 +151,16 @@ impl Render for TooltipView {
                         if this.update(cx, |_, _| ()).is_err() {
                             break;
                         }
-                        LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(Instant::now())));
+                        LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(motion_clock::now())));
                     }
                 })
                 .detach();
             }
         } else if !self.waiting {
             self.waiting = true;
-            let wait = self.reveal_at.saturating_duration_since(now);
+            let reveal_at = self.reveal_at;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
+                motion_clock::sleep_until(cx.background_executor().clone(), reveal_at).await;
                 this.update(cx, |_, cx| cx.notify()).ok();
             })
             .detach();

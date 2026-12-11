@@ -20,6 +20,7 @@ use crate::chrome_slots::{SlotId, native_slot};
 use crate::plugins::markdown::{Block, Span, parse_markdown};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::primitives::virtual_list::{self, VirtualItem};
+use crate::sidebar::motion_clock;
 use crate::window::viewports::tab_viewport;
 
 pub const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
@@ -1415,6 +1416,9 @@ impl AnimChannel {
         }
         match easing {
             EasingKind::Spring => {
+                if dt <= 0.0 {
+                    return true;
+                }
                 let mut remaining = dt.clamp(0.001, 0.05);
                 let stiffness = stiffness.clamp(1.0, 2000.0);
                 let damping = damping.clamp(0.0, 500.0);
@@ -1491,7 +1495,7 @@ impl AnimatedState {
             height: None,
             opacity: None,
             radius: None,
-            last_frame: Instant::now(),
+            last_frame: motion_clock::now(),
             was_moving: false,
         }
     }
@@ -1567,7 +1571,7 @@ impl NativeWidget for AnimatedWidget {
             .and_then(|raw| parse_canvas_color(raw, cx.palette));
         let state = window.use_keyed_state(cx.id.clone(), app, |_, _| AnimatedState::new());
         let (x, y, w, h, opacity, radius, moving, settled) = state.update(app, |anim, _| {
-            let now = Instant::now();
+            let now = motion_clock::now();
             let dt = now.saturating_duration_since(anim.last_frame).as_secs_f32();
             anim.last_frame = now;
             let (x, mx) = AnimatedState::update_channel(&mut anim.x, target_x, dt, spec);
@@ -1711,6 +1715,21 @@ pub fn ardia_widgets() -> NativeWidgetRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spring_holds_still_while_the_clock_does_not_move() {
+        let mut channel = AnimChannel::new(0.0);
+        channel.set_target(100.0);
+        for _ in 0..5 {
+            assert!(channel.step(0.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        }
+        assert_eq!(
+            channel.current, 0.0,
+            "renders at a frozen clock leave the spring where it was"
+        );
+        assert!(channel.step(1.0 / 60.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        assert!(channel.current > 0.0, "a real frame still moves it");
+    }
 
     #[test]
     fn every_standard_widget_is_registered_once_and_typed() {
