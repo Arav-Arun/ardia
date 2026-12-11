@@ -2039,6 +2039,14 @@ impl AppCoordinator {
         reply
     }
 
+    pub fn unanswered_confirm(&self, id: u64) {
+        let waiting = self.bridge.lock().webkit.confirms.remove(&id);
+        if waiting.is_some() {
+            log::info!("a confirmation found no window to ask in, so it stays unanswered");
+        }
+        drop(waiting);
+    }
+
     pub fn answer_confirm(&self, id: u64, confirmed: bool) {
         if let Some(answer) = self.bridge.lock().webkit.confirms.remove(&id) {
             let _ = answer.send(confirmed);
