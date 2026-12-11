@@ -265,8 +265,15 @@ impl DialogShade {
                     .min(area.size.height - size.height)
                     .max(0.0),
             );
-            let _: () = msg_send![&*card, setFrame: NSRect::new(origin, size)];
-            let _: () = msg_send![&*card, setBoundsSize: natural];
+            let target = NSRect::new(origin, size);
+            let current: NSRect = msg_send![&*card, frame];
+            if current != target {
+                let _: () = msg_send![&*card, setFrame: target];
+            }
+            let current_bounds: NSRect = msg_send![&*card, bounds];
+            if current_bounds.size != natural {
+                let _: () = msg_send![&*card, setBoundsSize: natural];
+            }
         }
     }
 }

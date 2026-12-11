@@ -1,5 +1,9 @@
-use super::liquid_glass::{
-    appearance, new_layer, ns_color, set_layer_color, transparent_class, with_disabled_actions,
+use super::{
+    layout_writes::{self, Writer},
+    liquid_glass::{
+        appearance, new_layer, ns_color, same_appearance, set_layer_color, transparent_class,
+        with_disabled_actions,
+    },
 };
 use gpui::{
     BackdropAppearance, BackdropGradient, BackdropGradients, BackdropLayerSpec, DEFAULT_GRAIN_SEED,
@@ -264,17 +268,23 @@ impl Backdrop {
 }
 
 fn configure_blur(blur: &NSVisualEffectView, spec: Option<&BackdropLayerSpec>) {
-    match spec {
-        Some(spec) => {
-            blur.setMaterial(NSVisualEffectMaterial(backdrop_material(spec.appearance)));
-            blur.setEmphasized(true);
-            blur.setAppearance(appearance(Some(spec.appearance)).as_deref());
-        }
-        None => {
-            blur.setMaterial(NSVisualEffectMaterial::Sidebar);
-            blur.setEmphasized(false);
-            blur.setAppearance(None);
-        }
+    let (material, emphasized, target_appearance) = match spec {
+        Some(spec) => (
+            NSVisualEffectMaterial(backdrop_material(spec.appearance)),
+            true,
+            appearance(Some(spec.appearance)),
+        ),
+        None => (NSVisualEffectMaterial::Sidebar, false, None),
+    };
+    if blur.material() != material {
+        blur.setMaterial(material);
+    }
+    if blur.isEmphasized() != emphasized {
+        blur.setEmphasized(emphasized);
+    }
+    if !same_appearance(blur.appearance().as_deref(), target_appearance.as_deref()) {
+        layout_writes::record_in_view(Writer::Appearance, blur);
+        blur.setAppearance(target_appearance.as_deref());
     }
 }
 
@@ -1396,5 +1406,81 @@ mod tests {
             NSVisualEffectState::FollowsWindowActiveState
         );
         backdrop.remove();
+    }
+
+    #[test]
+    fn configure_blur_skips_redundant_material_and_appearance_writes() {
+        use objc2::{
+            runtime::{ClassBuilder, Sel},
+            sel,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static APPEARANCE_WRITES: AtomicUsize = AtomicUsize::new(0);
+        static MATERIAL_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn set_appearance(this: &AnyObject, _: Sel, value: *mut AnyObject) {
+            APPEARANCE_WRITES.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                let _: () =
+                    msg_send![super(this, class!(NSVisualEffectView)), setAppearance: value];
+            }
+        }
+
+        extern "C" fn set_material(this: &AnyObject, _: Sel, value: NSVisualEffectMaterial) {
+            MATERIAL_WRITES.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                let _: () = msg_send![super(this, class!(NSVisualEffectView)), setMaterial: value];
+            }
+        }
+
+        let class = {
+            static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+            *CLASS.get_or_init(|| {
+                let name = c"GPUITestCountingBlurView";
+                let Some(mut builder) = ClassBuilder::new(name, class!(NSVisualEffectView)) else {
+                    return AnyClass::get(name).unwrap_or(class!(NSVisualEffectView));
+                };
+                unsafe {
+                    builder.add_method(
+                        sel!(setAppearance:),
+                        set_appearance as extern "C" fn(_, Sel, *mut AnyObject),
+                    );
+                    builder.add_method(
+                        sel!(setMaterial:),
+                        set_material as extern "C" fn(_, Sel, NSVisualEffectMaterial),
+                    );
+                }
+                builder.register()
+            })
+        };
+
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(100., 100.));
+        let blur: Retained<NSVisualEffectView> =
+            unsafe { msg_send![msg_send![class, alloc], initWithFrame: frame] };
+        let dark = BackdropLayerSpec::default();
+        let light = BackdropLayerSpec::treatment(BackdropAppearance::Light, gpui::rgba(0xb25b6b5c));
+
+        APPEARANCE_WRITES.store(0, Ordering::SeqCst);
+        MATERIAL_WRITES.store(0, Ordering::SeqCst);
+        configure_blur(&blur, Some(&dark));
+        assert_eq!(APPEARANCE_WRITES.load(Ordering::SeqCst), 1);
+        assert_eq!(MATERIAL_WRITES.load(Ordering::SeqCst), 1);
+
+        configure_blur(&blur, Some(&dark));
+        assert_eq!(
+            APPEARANCE_WRITES.load(Ordering::SeqCst),
+            1,
+            "unchanged spec must not re-set appearance"
+        );
+        assert_eq!(
+            MATERIAL_WRITES.load(Ordering::SeqCst),
+            1,
+            "unchanged spec must not re-set material"
+        );
+
+        configure_blur(&blur, Some(&light));
+        assert_eq!(APPEARANCE_WRITES.load(Ordering::SeqCst), 2);
+        assert_eq!(MATERIAL_WRITES.load(Ordering::SeqCst), 2);
     }
 }

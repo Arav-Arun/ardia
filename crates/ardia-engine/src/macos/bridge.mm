@@ -1907,9 +1907,15 @@ NSMutableSet<ABPopupWindow *> *PopupWindows() {
   [super setFrameSize:size];
   const CGFloat inset = 10, glyph = 16, gap = 5;
   const CGFloat text = ceil(_origin.intrinsicContentSize.height);
-  _glyph.frame = NSMakeRect(inset, floor((size.height - glyph) / 2), glyph, glyph);
+  NSRect glyphTarget = NSMakeRect(inset, floor((size.height - glyph) / 2), glyph, glyph);
+  if (!NSEqualRects(_glyph.frame, glyphTarget)) {
+    _glyph.frame = glyphTarget;
+  }
   const CGFloat left = inset + glyph + gap;
-  _origin.frame = NSMakeRect(left, floor((size.height - text) / 2), MAX(size.width - left - inset, 0), text);
+  NSRect originTarget = NSMakeRect(left, floor((size.height - text) / 2), MAX(size.width - left - inset, 0), text);
+  if (!NSEqualRects(_origin.frame, originTarget)) {
+    _origin.frame = originTarget;
+  }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {

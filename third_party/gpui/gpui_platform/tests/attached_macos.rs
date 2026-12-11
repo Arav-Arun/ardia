@@ -117,6 +117,8 @@ mod macos {
         attached_launch_leaves_the_host_application_alone(app, &host_delegate);
         a11y_window_teardown_preserves_kvo_observers();
         appearance_change_defers_traffic_light_layout();
+        appearance_change_defers_callback_and_coalesces_repeated_notices();
+        resize_places_traffic_lights_before_the_pass_commits();
         attached_application_runs_embedded();
         windows_keep_key_appearance_while_the_app_is_inactive();
         hosted_window_composites_glass_in_paint_order();
@@ -5649,6 +5651,124 @@ mod macos {
 
         window.set_background_appearance(WindowBackgroundAppearance::Blurred);
         window.show_character_palette();
+        drop(window);
+        run_main_queue(0.1);
+    }
+
+    fn appearance_change_defers_callback_and_coalesces_repeated_notices() {
+        let platform = MacPlatform::new_attached();
+        let mut params = window_params(None);
+        params.titlebar = Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(22.), px(18.))),
+            ..Default::default()
+        });
+        let window = platform
+            .open_window(
+                WindowHandle::<Blank>::new(WindowId::from(96)).into(),
+                params,
+            )
+            .expect("titled window");
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let calls = calls.clone();
+            window.on_appearance_changed(Box::new(move || {
+                calls.set(calls.get() + 1);
+            }));
+        }
+        let gpui_view = match window.window_handle().map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::AppKit(handle)) => handle.ns_view.as_ptr().cast::<AnyObject>(),
+            _ => panic!("a window has an AppKit view"),
+        };
+        unsafe {
+            let _: () = msg_send![gpui_view, viewDidChangeEffectiveAppearance];
+            let _: () = msg_send![gpui_view, viewDidChangeEffectiveAppearance];
+        }
+        assert_eq!(
+            calls.get(),
+            0,
+            "appearance callback must defer out of AppKit's layout pass"
+        );
+        run_main_queue(0.1);
+        assert_eq!(
+            calls.get(),
+            1,
+            "repeated appearance notices in one pass deliver one callback"
+        );
+
+        unsafe {
+            let _: () = msg_send![gpui_view, viewDidChangeEffectiveAppearance];
+        }
+        run_main_queue(0.1);
+        assert_eq!(
+            calls.get(),
+            1,
+            "a notice whose effective appearance did not change must not restyle again"
+        );
+
+        let ns_window = gpui_ns_window(&*window);
+        unsafe {
+            let effective: *mut AnyObject = msg_send![ns_window, effectiveAppearance];
+            let name: *mut AnyObject = msg_send![effective, name];
+            let dark: Bool = msg_send![name, containsString: &*ns_string(c"Dark")];
+            let flipped = ns_string(if dark.as_bool() {
+                c"NSAppearanceNameAqua"
+            } else {
+                c"NSAppearanceNameDarkAqua"
+            });
+            let appearance: *mut AnyObject =
+                msg_send![class!(NSAppearance), appearanceNamed: &*flipped];
+            let _: () = msg_send![ns_window, setAppearance: appearance];
+            let _: () = msg_send![gpui_view, viewDidChangeEffectiveAppearance];
+        }
+        run_main_queue(0.1);
+        assert_eq!(
+            calls.get(),
+            2,
+            "a real appearance change still reaches the callback"
+        );
+        drop(window);
+        run_main_queue(0.1);
+    }
+
+    fn resize_places_traffic_lights_before_the_pass_commits() {
+        let platform = MacPlatform::new_attached();
+        let mut params = window_params(None);
+        params.titlebar = Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(22.), px(18.))),
+            ..Default::default()
+        });
+        let window = platform
+            .open_window(
+                WindowHandle::<Blank>::new(WindowId::from(97)).into(),
+                params,
+            )
+            .expect("titled window");
+        let ns_window = gpui_ns_window(&*window);
+        let close_button: *mut AnyObject =
+            unsafe { msg_send![ns_window, standardWindowButton: 0usize] };
+        assert!(!close_button.is_null(), "close button exists");
+        run_main_queue(0.1);
+
+        for _ in 0..3 {
+            unsafe {
+                let frame: Rect = msg_send![ns_window, frame];
+                let grown = Rect {
+                    width: frame.width + 37.,
+                    height: frame.height + 23.,
+                    ..frame
+                };
+                let _: () = msg_send![ns_window, setFrame: grown, display: Bool::YES];
+                let _: () = msg_send![ns_window, layoutIfNeeded];
+                let placed: Rect = msg_send![close_button, frame];
+                assert_eq!(
+                    (placed.x, placed.y),
+                    (22., 18.),
+                    "AppKit re-tiles the buttons inside setFrame:, so the move must land before the pass commits"
+                );
+            }
+        }
         drop(window);
         run_main_queue(0.1);
     }
