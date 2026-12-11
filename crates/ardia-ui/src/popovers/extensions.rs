@@ -90,6 +90,25 @@ pub fn popup_origin(anchor: (f32, f32, f32, f32), width: f32, window_width: f32)
     (left, y + h + POPUP_GAP)
 }
 
+pub fn fallback_anchor(
+    layout: &crate::window::layout::ChromeLayout,
+    width: f32,
+    window_width: f32,
+) -> (f32, f32, f32, f32) {
+    let page = layout.page();
+    let right = page.right() - panel::POPOVER_MARGIN;
+    let (left, _) = popup_origin((right, page.y - POPUP_GAP, 0.0, 0.0), width, window_width);
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(layout, left, width, page.y);
+    (right, edge + panel::POPOVER_MARGIN - POPUP_GAP, 0.0, 0.0)
+}
+
+pub fn fitted_height(height: f32, top: f32, window_height: f32) -> f32 {
+    height
+        .min(window_height - top - POPUP_EDGE)
+        .max(POPUP_MIN.1)
+}
+
 pub fn extension_popup(
     c: &Chrome,
     popup: &ExtensionPopupView,
@@ -106,16 +125,9 @@ pub fn extension_popup(
                 crate::scale::points(bounds.size.height),
             )
         })
-        .unwrap_or_else(|| {
-            let page = c.layout.page();
-            (
-                page.right() - panel::POPOVER_MARGIN,
-                page.y - POPUP_GAP,
-                0.0,
-                0.0,
-            )
-        });
+        .unwrap_or_else(|| fallback_anchor(c.layout, width, window_width));
     let (left, top) = popup_origin(anchor, width, window_width);
+    let height = fitted_height(height, top, c.layout.height);
     let sized = popup.sized;
     let card = div()
         .id("extension-popup")

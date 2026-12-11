@@ -460,7 +460,7 @@ pub const MARGIN: f32 = 8.0;
 pub const ARROW_HEIGHT: f32 = 9.0;
 pub const ARROW_GAP: f32 = 1.0;
 const FALLBACK_TOP: f32 = 44.0;
-const FALLBACK_SIDEBAR_LEFT: f32 = 10.0;
+pub const FALLBACK_SIDEBAR_LEFT: f32 = 10.0;
 const FALLBACK_FOOTER_BOTTOM: f32 = ardia_theme::layout::sidebar::FOOTER_HEIGHT + 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -579,13 +579,33 @@ pub fn arrow_clearance(has_arrow: bool) -> f32 {
 }
 
 pub fn placement_for(c: &Chrome) -> Placement {
-    place(
-        (c.layout.width, c.layout.height),
-        button_rect(c),
-        c.layout.strip.is_some(),
-        c.state.sidebar_side(c.window.id.as_str()) == ardia_state::model::SidebarSide::Right,
-        c.layout.strip.is_none() && crate::sidebar::header::downloads_in_footer(c),
+    clear_of_corner_plate(
+        place(
+            (c.layout.width, c.layout.height),
+            button_rect(c),
+            c.layout.strip.is_some(),
+            c.state.sidebar_side(c.window.id.as_str()) == ardia_state::model::SidebarSide::Right,
+            c.layout.strip.is_none() && crate::sidebar::header::downloads_in_footer(c),
+        ),
+        crate::window::caption_buttons::page_corner_plate(c.layout),
     )
+}
+
+pub fn clear_of_corner_plate(placed: Placement, plate: Option<Rect>) -> Placement {
+    let Some(top) = placed.top else {
+        return placed;
+    };
+    let lowered = crate::window::caption_buttons::top_below_corner_plate(
+        plate,
+        placed.left,
+        placed.width,
+        top - FALLBACK_SIDEBAR_LEFT,
+    ) + FALLBACK_SIDEBAR_LEFT;
+    Placement {
+        top: Some(lowered),
+        room: placed.room - (lowered - top),
+        ..placed
+    }
 }
 
 pub fn anchor(c: &Chrome) -> (f32, f32) {
