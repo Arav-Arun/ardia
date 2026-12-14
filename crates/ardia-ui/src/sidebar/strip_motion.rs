@@ -2,20 +2,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::primitives::favicon::Favicon;
 use crate::scale::px;
 use ardia_state::state::TabMap;
+use ardia_state::tabs::Tab;
 use ardia_state::{TabId, WindowId};
 use ardia_theme::motion::CubicBezier;
 use gpui::{AnyElement, IntoElement, Styled, canvas};
 
-use crate::sidebar::strip_layout::{EDGE_FADE, TabWidths};
+use crate::sidebar::strip_layout::TabWidths;
 
 pub const SLIDE: Duration = Duration::from_millis(200);
 pub const APPEAR: Duration = Duration::from_millis(170);
 pub const GHOST_FADE: Duration = Duration::from_millis(140);
 pub const TOGGLE: Duration = Duration::from_millis(180);
-pub const TUCK_FADE: Duration = Duration::from_millis(120);
-pub const EDGE_FADE_FLOOR: f32 = 0.25;
 pub const EDGE_FADE_ONSET: f32 = 24.0;
 
 pub fn slide_ease(t: f32) -> f32 {
@@ -94,6 +94,17 @@ pub struct Held {
     pub end: f32,
 }
 
+#[derive(PartialEq)]
+pub struct LayoutKey {
+    pub generation: u64,
+    pub widths: TabWidths,
+    pub page_width: u32,
+    pub active: TabId,
+    pub new_tab: Option<f32>,
+    pub end: f32,
+    pub folded: std::collections::HashSet<TabId>,
+}
+
 #[derive(Default)]
 pub struct StripMotion {
     pub xs: HashMap<String, (f32, f32)>,
@@ -102,7 +113,7 @@ pub struct StripMotion {
     pub placed: HashMap<String, HashMap<String, (f32, f32)>>,
     pub chip_widths: HashMap<String, Toggle>,
     pub slid_at: Option<Instant>,
-    pub drawn_xs: HashMap<String, f32>,
+    pub drawn_bounds: Vec<(f32, f32)>,
     pub slides: HashMap<String, Slide>,
     pub appears: HashMap<String, Instant>,
     pub ghosts: Vec<Ghost>,
@@ -113,7 +124,7 @@ pub struct StripMotion {
     pub count: usize,
     pub page_width: f32,
     pub seeded: bool,
-    pub last: HashMap<String, (String, crate::primitives::favicon::Favicon)>,
+    pub layout: Option<LayoutKey>,
 }
 
 thread_local! {
@@ -132,7 +143,6 @@ pub struct Shot {
     pub key: String,
     pub x: f32,
     pub width: f32,
-    pub label: Option<(String, crate::primitives::favicon::Favicon)>,
     pub tabs: Vec<TabId>,
     pub shown: Vec<TabId>,
     pub group: bool,
@@ -140,39 +150,41 @@ pub struct Shot {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Was {
+    index: usize,
     pub tabs: Vec<TabId>,
     pub shown: Vec<TabId>,
     pub group: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub struct Plan {
-    pub moved: Vec<String>,
-    pub appeared: Vec<String>,
-    pub closed: Vec<String>,
-    pub stepped: bool,
+struct Plan {
+    moved: Vec<String>,
+    appeared: Vec<String>,
+    closed: Vec<(String, f32, f32)>,
+    stepped: bool,
 }
 
-pub struct Before<'a> {
-    pub xs: &'a HashMap<String, (f32, f32)>,
-    pub was: &'a HashMap<String, Was>,
-    pub tabs: &'a TabMap,
-}
-
-pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32)) -> Plan {
+fn plan(
+    before: &StripMotion,
+    after: &[Shot],
+    xs: &HashMap<String, (f32, f32)>,
+    tabs: &TabMap,
+    viewport: (f32, f32),
+    now: Instant,
+) -> Plan {
     let seen = |x: f32, w: f32| x + w > viewport.0 - 48.0 && x < viewport.1 + 48.0;
     let gone = |t: &TabId| !tabs.contains_key(t);
     let new = |t: &TabId| !before.tabs.contains_key(t);
     let member_changed = after.iter().any(|s| {
-        before.was.get(&s.key).is_some_and(|was| {
-            was.shown.iter().any(|t| !s.shown.contains(t) && gone(t))
-                || s.shown.iter().any(|t| !was.shown.contains(t) && new(t))
-        })
+        before
+            .was
+            .get(&s.key)
+            .is_some_and(|was| was.shown.iter().any(gone) || s.shown.iter().any(new))
     });
     let closed: Vec<String> = before
         .xs
         .iter()
-        .filter(|(k, _)| !k.starts_with('~') && !after.iter().any(|s| &s.key == *k))
+        .filter(|(k, _)| !k.starts_with('~') && !xs.contains_key(*k))
         .filter(|(k, _)| {
             before
                 .was
@@ -187,15 +199,12 @@ pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32))
             !s.key.starts_with('~') && !before.xs.contains_key(&s.key) && s.tabs.iter().all(new)
         })
         .collect();
-    let before_order: Vec<&String> = {
-        let mut keys: Vec<(&String, f32)> = before.xs.iter().map(|(k, (x, _))| (k, *x)).collect();
-        keys.sort_by(|a, b| a.1.total_cmp(&b.1));
-        keys.into_iter().map(|(k, _)| k).collect()
-    };
-    let after_order: Vec<&String> = after.iter().map(|s| &s.key).collect();
-    let same_chips = before_order.len() == after_order.len()
-        && after_order.iter().all(|k| before.xs.contains_key(*k));
-    let rearranged = same_chips && before_order != after_order;
+    let rearranged = before.was.len() == after.len()
+        && after.iter().all(|s| before.was.contains_key(&s.key))
+        && after
+            .iter()
+            .enumerate()
+            .any(|(i, s)| before.was[&s.key].index != i);
     if closed.is_empty() && opened.is_empty() && !member_changed && !rearranged {
         return Plan::default();
     }
@@ -220,7 +229,10 @@ pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32))
         .collect();
     let closed = closed
         .into_iter()
-        .filter(|k| before.xs.get(k).is_some_and(|(x, w)| seen(*x, *w)))
+        .filter_map(|key| {
+            let (x, width) = before.shown_bounds(&key, now);
+            seen(x, width).then_some((key, x, width))
+        })
         .collect();
     Plan {
         moved,
@@ -231,15 +243,40 @@ pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32))
 }
 
 impl StripMotion {
+    fn shown_bounds(&self, key: &str, now: Instant) -> (f32, f32) {
+        let (x, width) = self
+            .drawn_bounds
+            .get(self.was[key].index)
+            .copied()
+            .unwrap_or(self.xs[key]);
+        (x + self.offset(key, now), width)
+    }
+
+    pub fn land(&mut self, key: &str, delta: f32, now: Instant) -> Option<f32> {
+        let index = self.was.get(key)?.index;
+        let x = if let Some(bounds) = self.drawn_bounds.get_mut(index) {
+            bounds.0 += delta;
+            bounds.0
+        } else {
+            self.xs[key].0 + delta
+        };
+        Some(x + self.offset(key, now))
+    }
+
     pub fn advance(
         &mut self,
         shots: Vec<Shot>,
         tabs: &std::sync::Arc<TabMap>,
-        page_width: f32,
         viewport: (f32, f32),
         now: Instant,
         still: bool,
+        favicon: impl Fn(&Tab) -> Favicon,
     ) {
+        let xs: HashMap<_, _> = shots
+            .iter()
+            .map(|s| (s.key.clone(), (s.x, s.width)))
+            .collect();
+        let page_width = viewport.1 - viewport.0;
         let resized = (self.page_width - page_width).abs() > 0.5;
         self.page_width = page_width;
         if !self.seeded || resized || still {
@@ -248,16 +285,7 @@ impl StripMotion {
             self.appears.clear();
             self.ghosts.clear();
         } else {
-            let plan = plan(
-                Before {
-                    xs: &self.xs,
-                    was: &self.was,
-                    tabs: &self.tabs,
-                },
-                &shots,
-                tabs,
-                viewport,
-            );
+            let plan = plan(self, &shots, &xs, tabs, viewport, now);
             if plan != Plan::default() && self.slides.values().any(|s| !s.done(now)) {
                 ardia_telemetry::counts::count("tab_strip_motion_interrupts");
             }
@@ -268,15 +296,12 @@ impl StripMotion {
                 self.slid_at = Some(now);
             }
             for key in plan.moved {
-                let Some(new) = shots.iter().find(|s| s.key == key) else {
-                    continue;
-                };
-                let old = self.drawn_xs.get(&key).copied().unwrap_or(self.xs[&key].0);
-                let shown = old + self.slides.get(&key).map_or(0.0, |s| s.offset(now));
+                let new_x = xs[&key].0;
+                let (shown, _) = self.shown_bounds(&key, now);
                 self.slides.insert(
                     key,
                     Slide {
-                        from: shown - new.x,
+                        from: shown - new_x,
                         start: now,
                     },
                 );
@@ -286,15 +311,18 @@ impl StripMotion {
                 self.appears.insert(key, now);
             }
             ardia_telemetry::counts::add("tab_strip_close_motions", plan.closed.len() as u64);
-            for key in plan.closed {
-                let (x, width) = self.xs[&key];
-                if let Some((title, favicon)) = self.last.get(&key).cloned() {
+            for (key, x, width) in plan.closed {
+                let was = &self.was[&key];
+                if !was.group
+                    && let [id] = was.tabs.as_slice()
+                    && let Some(tab) = self.tabs.get(id)
+                {
                     self.ghosts.push(Ghost {
-                        key: key.clone(),
+                        key,
                         x,
                         width,
-                        title,
-                        favicon,
+                        title: crate::window::chrome::tab_title(tab).to_string(),
+                        favicon: favicon(tab),
                         start: now,
                     });
                 }
@@ -305,30 +333,22 @@ impl StripMotion {
             .retain(|_, at| progress(*at, now, APPEAR) < 1.0);
         self.ghosts
             .retain(|g| progress(g.start, now, GHOST_FADE) < 1.0);
-        self.chip_widths
-            .retain(|key, _| shots.iter().any(|s| &s.key == key));
+        self.xs = xs;
+        self.chip_widths.retain(|key, _| self.xs.contains_key(key));
         self.tabs = std::sync::Arc::clone(tabs);
-        self.xs = shots
-            .iter()
-            .map(|s| (s.key.clone(), (s.x, s.width)))
-            .collect();
-        self.was = shots
-            .iter()
-            .map(|s| {
+        self.was.clear();
+        self.was
+            .extend(shots.into_iter().enumerate().map(|(index, s)| {
                 (
-                    s.key.clone(),
+                    s.key,
                     Was {
-                        tabs: s.tabs.clone(),
-                        shown: s.shown.clone(),
+                        index,
+                        tabs: s.tabs,
+                        shown: s.shown,
                         group: s.group,
                     },
                 )
-            })
-            .collect();
-        self.last = shots
-            .into_iter()
-            .filter_map(|s| s.label.map(|l| (s.key, l)))
-            .collect();
+            }));
     }
 
     pub fn offset(&self, key: &str, now: Instant) -> f32 {
@@ -349,17 +369,24 @@ impl StripMotion {
     }
 
     pub fn running(&self, now: Instant) -> bool {
-        self.structural_running(now)
-            || self.groups.values().any(|(_, _, b)| b.running(now))
+        self.structural_running(now) || self.resizing(now)
+    }
+
+    pub fn resizing(&self, now: Instant) -> bool {
+        self.groups.values().any(|(_, _, b)| b.running(now))
             || self.chip_widths.values().any(|w| w.running(now))
     }
 
     pub fn chip_width(&mut self, key: &str, width: f32, now: Instant, glide: bool) -> f32 {
-        let entry = self.chip_widths.entry(key.to_owned()).or_insert(Toggle {
-            from: width,
-            to: width,
-            start: now,
-        });
+        let entry = if let Some(entry) = self.chip_widths.get_mut(key) {
+            entry
+        } else {
+            self.chip_widths.entry(key.to_owned()).or_insert(Toggle {
+                from: width,
+                to: width,
+                start: now,
+            })
+        };
         if !glide || (entry.to - width).abs() > 0.25 {
             if glide {
                 ardia_telemetry::counts::count("tab_strip_chip_width_glides");
@@ -457,12 +484,6 @@ pub fn edge_strength(scroll: f32, viewport: f32, content: f32) -> (f32, f32) {
     )
 }
 
-pub fn edge_mask_at(x: f32, width: f32, strength: (f32, f32)) -> f32 {
-    let from_left = (1.0 - x / EDGE_FADE).clamp(0.0, 1.0) * strength.0;
-    let from_right = (1.0 - (width - x) / EDGE_FADE).clamp(0.0, 1.0) * strength.1;
-    1.0 - (1.0 - EDGE_FADE_FLOOR) * (from_left + from_right).min(1.0)
-}
-
 pub fn frame_driver(running: bool) -> AnyElement {
     canvas(
         move |_, window, _| {
@@ -531,7 +552,6 @@ mod tests {
             key: k.into(),
             x,
             width: 173.0,
-            label: Some((k.into(), crate::primitives::favicon::Favicon::Letter('a'))),
             tabs: vec![TabId::new(k)],
             shown: vec![TabId::new(k)],
             group: false,
@@ -543,7 +563,6 @@ mod tests {
             key: k.into(),
             x,
             width,
-            label: None,
             tabs: members.iter().map(|t| TabId::new(*t)).collect(),
             shown: shown.iter().map(|t| TabId::new(*t)).collect(),
             group: true,
@@ -557,19 +576,19 @@ mod tests {
         m.advance(
             vec![shot("a", 0.0), shot("b", 177.0), shot("c", 354.0)],
             &tabs(&["a", "b", "c"]),
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(!m.running(now));
         m.advance(
             vec![shot("a", 0.0), shot("c", 177.0)],
             &tabs(&["a", "c"]),
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert_eq!(m.offset("c", now), 177.0);
         assert_eq!(m.ghosts.len(), 1);
@@ -577,13 +596,54 @@ mod tests {
         m.advance(
             vec![shot("a", 0.0), shot("c", 177.0), shot("d", 354.0)],
             &tabs(&["a", "c", "d"]),
-            900.0,
             (0.0, 900.0),
             now + SLIDE,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(m.shown("d", now + SLIDE) < 0.01);
         assert!((m.shown("d", now + SLIDE + APPEAR) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn only_a_visible_closed_tab_resolves_its_previous_face() {
+        let now = Instant::now();
+        let mut m = StripMotion::default();
+        let mut before = tabs(&["a", "b", "c", "d"]);
+        let b = std::sync::Arc::make_mut(
+            std::sync::Arc::make_mut(&mut before)
+                .get_mut(&TabId::new("b"))
+                .unwrap(),
+        );
+        b.url = "https://bravo.example/".into();
+        b.title = "Bravo".into();
+        m.advance(
+            shots(&["a", "b", "c", "d"]),
+            &before,
+            (0.0, 330.0),
+            now,
+            false,
+            |_| panic!("no close"),
+        );
+        m.drawn_bounds = vec![(0., 173.), (177.5, 172.5), (354., 173.), (531., 173.)];
+        m.advance(
+            shots(&["a", "c"]),
+            &tabs(&["a", "c"]),
+            (0.0, 330.0),
+            now,
+            false,
+            |tab| {
+                assert_eq!(tab.id.as_str(), "b");
+                crate::primitives::favicon::tab_favicon_of(tab)
+            },
+        );
+        assert_eq!(m.ghosts.len(), 1);
+        let ghost = &m.ghosts[0];
+        assert_eq!(ghost.title, "Bravo");
+        assert_eq!(ghost.favicon, Favicon::Letter('B'));
+        assert_eq!((ghost.x, ghost.width), (177.5, 172.5));
+        assert_eq!(m.offset("c", now + SLIDE / 2), 44.25);
+        assert_eq!(m.offset("c", now + SLIDE), 0.);
     }
 
     #[test]
@@ -595,19 +655,19 @@ mod tests {
         m.advance(
             vec![open, shot("d", 607.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         let folded = group_shot("group:g", 0.0, 80.0, &["a", "b", "c"], &[]);
         m.advance(
             vec![folded, shot("d", 87.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert_eq!(
             m.offset("d", now),
@@ -625,18 +685,18 @@ mod tests {
         m.advance(
             vec![shot("a", 0.0), shot("b", 177.0), shot("c", 354.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         m.advance(
             vec![shot("b", 0.0), shot("a", 177.0), shot("c", 354.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(
             m.slides.contains_key("a") && m.slides.contains_key("b"),
@@ -646,18 +706,18 @@ mod tests {
         m.advance(
             vec![shot("a", 0.0), shot("b", 177.0), shot("c", 354.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         m.advance(
             vec![shot("a", 0.0), shot("b", 233.0), shot("c", 410.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(
             m.slides.is_empty(),
@@ -673,10 +733,10 @@ mod tests {
         m.advance(
             vec![shot("a", 0.0), shot("b", 177.0), shot("c", 354.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         let mut split = shot("a", 0.0);
         split.tabs = vec![TabId::new("a"), TabId::new("b")];
@@ -685,10 +745,10 @@ mod tests {
         m.advance(
             vec![split, shot("c", 304.0)],
             &all,
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(m.slides.is_empty() && m.appears.is_empty() && m.ghosts.is_empty());
     }
@@ -701,18 +761,18 @@ mod tests {
         m.advance(
             vec![g(400.0, &["a", "b"]), shot("d", 407.0)],
             &tabs(&["a", "b", "d"]),
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         m.advance(
             vec![g(230.0, &["a"]), shot("d", 237.0)],
             &tabs(&["a", "d"]),
-            900.0,
             (0.0, 900.0),
             now,
             false,
+            crate::primitives::favicon::tab_favicon_of,
         );
         assert!(m.slides.is_empty());
     }
@@ -771,8 +831,42 @@ mod tests {
         assert_eq!(edge_strength(0.0, 500.0, 500.0), (0.0, 0.0));
         let s = edge_strength(100.0, 500.0, 1000.0);
         assert_eq!(s, (1.0, 1.0));
-        assert!((edge_mask_at(0.0, 500.0, s) - EDGE_FADE_FLOOR).abs() < 1e-6);
-        assert_eq!(edge_mask_at(250.0, 500.0, s), 1.0);
+    }
+
+    fn shots(ids: &[&str]) -> Vec<Shot> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, k)| shot(k, i as f32 * 177.0))
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_close_clips_the_fade_at_the_sliding_position() {
+        let start = Instant::now();
+        for (elapsed, left, expected) in [
+            (SLIDE / 4, 0.0, None),
+            (SLIDE / 4, 410.0, Some(276.5625)),
+            (SLIDE / 2, 0.0, Some(221.25)),
+            (SLIDE, 0.0, Some(177.0)),
+        ] {
+            let mut m = StripMotion::default();
+            let viewport = (left, left + 220.0);
+            let mut step = |ids: &[&str], at| {
+                m.advance(
+                    shots(ids),
+                    &tabs(ids),
+                    viewport,
+                    at,
+                    false,
+                    crate::primitives::favicon::tab_favicon_of,
+                );
+            };
+            step(&["a", "b", "c", "d", "e", "f"], start);
+            step(&["a", "c", "d", "e", "f"], start);
+            step(&["a", "d", "e", "f"], start + elapsed);
+            let fade = m.ghosts.iter().find(|g| g.key == "c");
+            assert_eq!(fade.map(|g| g.x), expected, "{elapsed:?} at {left}");
+        }
     }
 
     #[test]
@@ -781,12 +875,14 @@ mod tests {
         let now = Instant::now();
         let mut m = StripMotion::default();
         let step = |m: &mut StripMotion, ids: &[&str], at: Instant| {
-            let shots = ids
-                .iter()
-                .enumerate()
-                .map(|(i, k)| shot(k, i as f32 * 177.0))
-                .collect();
-            m.advance(shots, &tabs(ids), 900.0, (0.0, 900.0), at, false);
+            m.advance(
+                shots(ids),
+                &tabs(ids),
+                (0.0, 900.0),
+                at,
+                false,
+                crate::primitives::favicon::tab_favicon_of,
+            );
         };
         step(&mut m, &["a", "b", "c", "d"], now);
         step(&mut m, &["a", "c", "d"], now);

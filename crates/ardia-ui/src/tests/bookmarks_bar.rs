@@ -1,22 +1,13 @@
-use ardia_state::groups::GroupColor;
-use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, BookmarkId, GroupPatch, ProfileId};
 use std::sync::Arc;
 
-use gpui::{TestAppContext, VisualTestContext};
+use ardia_state::groups::GroupColor;
+use ardia_state::settings::SettingsPatch;
+use ardia_state::{Action, BookmarkId, GroupPatch};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, active_profile as profile, bar_titles};
 use crate::UiHost;
 use crate::pages::bookmarks::edits;
-
-fn profile(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .tab(browser.active().as_str())
-        .unwrap()
-        .profile_id
-        .clone()
-}
 
 fn show_bar(browser: &Browser, cx: &mut TestAppContext) {
     browser.act(
@@ -56,15 +47,6 @@ fn seed(browser: &Browser) -> BookmarkId {
     folder
 }
 
-fn bar_titles(browser: &Browser) -> Vec<String> {
-    let state = browser.state();
-    let tree = state.bookmarks_of(&profile(browser)).unwrap();
-    tree.children(tree.bar().as_str())
-        .iter()
-        .map(|id| tree.get(id.as_str()).unwrap().title().to_owned())
-        .collect()
-}
-
 #[gpui::test]
 fn the_bar_shows_items_and_other_bookmarks_under_the_toolbar(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -76,6 +58,69 @@ fn the_bar_shows_items_and_other_bookmarks_under_the_toolbar(cx: &mut TestAppCon
     assert!(bar.top() >= toolbar.bottom() - gpui::px(1.));
     assert!(browser.bounds(cx, "bookmarks-bar-item:Alpha").is_some());
     assert!(browser.bounds(cx, "bookmarks-bar-item:Work").is_some());
+}
+
+#[gpui::test]
+fn the_tinted_bookmarks_bar_rounds_only_exposed_card_corners(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    show_bar(&browser, cx);
+    let tint = ardia_theme::RgbaColor::hex(0x101820);
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: browser.active(),
+            update: ardia_state::actions::PageUpdate {
+                url: Some("https://alpha.example/".into()),
+                theme_color: Some(Some(tint)),
+                ..Default::default()
+            },
+        },
+    );
+    for (tabs, address, exposed) in [
+        ("sidebar", "sidebar", true),
+        ("sidebar", "toolbar", false),
+        ("top", "sidebar", false),
+    ] {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("tabLayout", tabs)
+                    .set("addressBar", address)
+                    .set("pageFrame", 6),
+                from_sync: false,
+            },
+        );
+        browser.redraw(cx);
+        let bar = browser.bounds(cx, "bookmarks-bar").expect("bookmarks bar");
+        let card = browser.bounds(cx, "content-card").expect("page card");
+        assert_eq!(bar.top() == card.top(), exposed);
+        let radius = browser.view(cx, |view| view.layout.unwrap().frame.radius);
+        assert!(radius > 0.0);
+        cx.update_window(browser.handle.into(), |_, window, _| {
+            let scale = window.scale_factor();
+            let bounds = bar.scale(scale);
+            let scene = window.rendered_scene().flatten_groups();
+            let fill = scene
+                .quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds == bounds
+                        && quad.content_mask.bounds.contains(&bounds.origin)
+                        && quad.background.as_solid()
+                            == Some(crate::primitives::theme_bridge::hsla(tint))
+                })
+                .expect("site tint covering the bookmarks bar");
+            let corners = fill.corner_radii;
+            let top = if exposed { radius * scale } else { 0.0 };
+            assert_eq!(corners.top_left.0, top);
+            assert_eq!(corners.top_right.0, top);
+            assert_eq!(corners.bottom_left.0, 0.0);
+            assert_eq!(corners.bottom_right.0, 0.0);
+        })
+        .expect("the window is open");
+    }
 }
 
 #[gpui::test]
@@ -758,7 +803,7 @@ fn star_opens_the_dialog_under_the_field(
     cx: &mut TestAppContext,
     case: &str,
 ) -> gpui::Bounds<gpui::Pixels> {
-    point_at(browser, cx, "arc-address");
+    point_at(browser, cx, "arc-address-actions");
     browser.click(cx, "field-bookmark");
     browser.redraw(cx);
     let field = browser

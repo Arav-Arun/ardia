@@ -105,7 +105,8 @@ fn rounded_overflow_mask_cost(cx: &mut gpui::TestAppContext) {
                             .unwrap();
                         let encoded = start.elapsed();
                         commands.commit();
-                        commands.waitUntilCompleted();
+                        crate::metal_renderer::wait_until_rendered(&commands)
+                            .expect("the timed frame renders");
                         if frame >= 3 {
                             samples.push((start.elapsed(), encoded));
                         }
@@ -393,6 +394,11 @@ fn resize_releases_every_tile() {
     let window = scrolled_window();
     let tiles = [coord(0, 0), coord(1, 0), coord(0, 1), coord(1, 1)];
     composite_and_compare(&mut harness, &window, (0., 0.), (37., -91.), &tiles, false);
+    assert!(harness.cache().holds(LayerKey(5), coord(0, 0)));
+
+    harness.renderer.set_drawable_size(device_size(1, 1), false);
+    assert!(harness.cache().holds(LayerKey(5), coord(0, 0)));
+    harness.renderer.set_drawable_size(window.size, false);
     assert!(harness.cache().holds(LayerKey(5), coord(0, 0)));
 
     harness.renderer.update_drawable_size(window.size);

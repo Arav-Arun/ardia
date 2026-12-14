@@ -1,90 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
+use ardia_state::{ProfileId, WindowId};
 
-struct Harness {
-    app: Arc<AppCoordinator>,
-}
+mod common;
 
-impl Harness {
-    fn new(data_dir: &Path) -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("decline"),
-        ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-        let config = CoordinatorConfig {
-            scratch: true,
-            data_dir: Some(data_dir.to_path_buf()),
-            ..CoordinatorConfig::default()
-        };
-        let app = AppCoordinator::new(store, engine, config);
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn act(&self, action: Action) -> ardia_state::Outcome {
-        let outcome = self.app.dispatch_action(action).expect("action");
-        self.pump();
-        outcome
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("a main window")
-    }
-
-    fn shown_profile(&self, window: &WindowId) -> ProfileId {
-        self.state()
-            .window(window.as_str())
-            .expect("the window")
-            .profile_id
-            .clone()
-    }
-
-    fn tab_profile(&self, tab: &TabId) -> ProfileId {
-        self.state()
-            .tab(tab.as_str())
-            .expect("the tab")
-            .profile_id
-            .clone()
-    }
-}
+use common::Harness;
 
 fn answer_next_dialog(dir: &Path, pick: &str) {
     std::fs::write(dir.join("dialog.json.pick"), pick).expect("pick file");
@@ -94,7 +17,7 @@ fn answer_next_dialog(dir: &Path, pick: &str) {
 fn a_declined_move_after_paging_to_another_profile_pages_back_home() {
     unsafe { std::env::set_var("ARDIA_TEST", "appDialog") };
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     let window = h.window();
     let home = h.shown_profile(&window);
     let tab = h
@@ -201,7 +124,7 @@ fn open_window(h: &Harness, urls: &[&str]) -> WindowId {
 fn the_menus_close_tab_asks_before_a_windows_last_tab_closes_it() {
     unsafe { std::env::set_var("ARDIA_TEST", "appDialog") };
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     let window = open_window(&h, &["https://only.example/"]);
     let tab = h.state().window(window.as_str()).expect("window").tab_ids[0].clone();
     answer_next_dialog(dir.path(), "cancel");
@@ -225,7 +148,7 @@ fn the_menus_close_tab_asks_before_a_windows_last_tab_closes_it() {
 fn the_menus_close_tab_keeps_the_window_when_the_command_bar_opens_new_tabs() {
     unsafe { std::env::set_var("ARDIA_TEST", "appDialog") };
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     h.act(Action::UpdateSettings {
         patch: ardia_state::settings::SettingsPatch::new().set("newTabOpens", "commandBar"),
         from_sync: false,
@@ -248,7 +171,7 @@ fn the_menus_close_tab_keeps_the_window_when_the_command_bar_opens_new_tabs() {
 #[test]
 fn the_menus_close_tab_dismisses_an_open_command_bar_first() {
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     let window = open_window(&h, &["https://one.example/", "https://two.example/"]);
     let tabs = h
         .state()
@@ -275,7 +198,7 @@ fn the_menus_close_tab_dismisses_an_open_command_bar_first() {
 fn moving_a_group_to_another_profile_asks_first() {
     unsafe { std::env::set_var("ARDIA_TEST", "appDialog") };
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     let window = open_window(&h, &["https://a.example/", "https://b.example/"]);
     let home = h.shown_profile(&window);
     let tabs = h
@@ -395,7 +318,7 @@ fn profiles_named(h: &Harness, name: &str) -> usize {
 fn reimporting_a_profile_whose_name_is_taken_asks_before_making_another() {
     unsafe { std::env::set_var("ARDIA_TEST", "appDialog") };
     let dir = tempfile::tempdir().expect("data dir");
-    let h = Harness::new(dir.path());
+    let h = Harness::scratch("decline", dir.path());
     h.act(Action::CreateProfile {
         name: "Work".into(),
         color: None,
@@ -403,12 +326,17 @@ fn reimporting_a_profile_whose_name_is_taken_asks_before_making_another() {
     });
     let before = h.state().profile_order.len();
 
-    answer_next_dialog(dir.path(), "cancel");
+    let (replace, new) = if cfg!(target_os = "linux") {
+        ("confirm", "cancel")
+    } else {
+        ("cancel", "confirm")
+    };
+    answer_next_dialog(dir.path(), replace);
     import_two(&h, " work ");
     let shown = asked(dir.path());
     assert_eq!(shown["title"], "Import as new profile?");
-    assert_eq!(shown["confirmTitle"], "Import as new profile");
-    assert_eq!(shown["cancelTitle"], "Replace this profile");
+    assert_eq!(shown[format!("{new}Title")], "Import as new profile");
+    assert_eq!(shown[format!("{replace}Title")], "Replace this profile");
     assert_eq!(
         h.state().profile_order.len(),
         before,
@@ -417,7 +345,7 @@ fn reimporting_a_profile_whose_name_is_taken_asks_before_making_another() {
     assert_eq!(profiles_named(&h, "Work"), 1);
 
     std::fs::remove_file(dir.path().join("dialog.json")).expect("asked once");
-    answer_next_dialog(dir.path(), "confirm");
+    answer_next_dialog(dir.path(), new);
     import_two(&h, "Work");
     assert!(dir.path().join("dialog.json").exists(), "it asks again");
     assert_eq!(

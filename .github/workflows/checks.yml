@@ -6,20 +6,26 @@ on:
       - ".gitattributes"
       - "apps/browser/**"
       - "crates/**"
+      - "third_party/gpui/**/*.rs"
+      - "third_party/gpui/**/Cargo.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "apps/site/**"
       - "apps/phone/**"
+      - "apps/android/scripts/android-version.ts"
       - "apps/cli/**"
       - "apps/docs/**"
       - "packages/**"
       - "engine/**"
       - "scripts/**"
       - "extras/**"
-      - "tests/**"
       - "spec/privacy.md"
       - "spec/engine/build.md"
       - "scripts/benchmarks/perf/vs-browsers.md"
       - "apps/site/src/content/release-notes/**"
       - "infra/site/**"
+      - "infra/docs/**"
+      - "infra/hexclave-cli/**"
       - ".agents/**"
       - ".claude/**"
       - ".github/**"
@@ -48,9 +54,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.vouch.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: vouch
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          retries: 3
+          script: |
+            const vouch = require(`${process.env.GITHUB_WORKSPACE}/.github/vouch/vouch.cjs`);
+            await vouch.gate({ github, context, core });
+
   changes:
     name: which checks run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -59,12 +90,14 @@ jobs:
       code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
       repo: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true' }}
       phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
+      docs: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.docs == 'true' }}
       pin: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.pin == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
         with:
           persist-credentials: false
+          sparse-checkout: .github
       - id: filter
         if: github.event_name != 'pull_request' || github.event.pull_request.changed_files < 3000
         continue-on-error: true
@@ -88,7 +121,6 @@ jobs:
               - "spec/engine/build.md"
               - "scripts/lib/**"
               - "scripts/security/**"
-              - "tests/**"
               - "package.json"
               - "pnpm-lock.yaml"
               - "pnpm-workspace.yaml"
@@ -103,12 +135,17 @@ jobs:
               - "scripts/benchmarks/perf/vs-browsers.md"
               - "apps/browser/src/**"
               - "crates/**"
+              - "third_party/gpui/**/*.rs"
+              - "third_party/gpui/**/Cargo.toml"
+              - "Cargo.toml"
+              - "Cargo.lock"
               - "scripts/**"
               - "extras/**"
               - "apps/site/**"
               - "apps/cli/**"
               - "apps/docs/**"
               - "apps/phone/scripts/**"
+              - "apps/android/scripts/android-version.ts"
               - "apps/phone/package.json"
               - "apps/browser/official-plugins.json"
               - "apps/browser/official-plugins-history.json"
@@ -117,6 +154,8 @@ jobs:
               - "engine/**"
               - "apps/site/src/content/release-notes/**"
               - "infra/site/**"
+              - "infra/docs/**"
+              - "infra/hexclave-cli/**"
               - ".agents/**"
               - ".claude/**"
               - ".github/**"
@@ -128,6 +167,11 @@ jobs:
               - "**/*Tests.swift"
               - "**/test_*.py"
               - "**/*Test.kt"
+            docs:
+              - "apps/docs/**"
+              - "infra/docs/**"
+              - "infra/hexclave-cli/**"
+              - ".github/workflows/checks.yml"
             phone:
               - "apps/phone/**"
               - "packages/phone/**"
@@ -140,17 +184,22 @@ jobs:
 
   check:
     name: typecheck and tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     concurrency:
       group: checks-code-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -167,18 +216,27 @@ jobs:
         run: pnpm run test:portable:mac
 
   repo:
-    name: repository, vouch and stale tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.repo == 'true') }}
+    name: repository, vouch and stale tests (${{ matrix.shard }}/3)
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.repo == 'true') }}
     concurrency:
-      group: checks-repo-${{ github.ref }}
+      group: checks-repo-${{ matrix.shard }}-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -186,39 +244,61 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Repository tests
-        run: node --run test:root
+        env:
+          SHARD: ${{ matrix.shard }}/3
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { spawnSync } = require("child_process");
+            const tokens = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts["test:root"].trim().split(/\s+/);
+            const globs = tokens.slice(tokens.indexOf("--test") + 1).filter((t) => !t.startsWith("-")).map((t) => t.replace(/^"|"$/g, ""));
+            const result = spawnSync(process.execPath, ["--no-warnings", "--test", "--test-concurrency=4", `--test-shard=${process.env.SHARD}`, ...globs], { stdio: "inherit" });
+            process.exit(result.status ?? 1);
+          '
+      - name: Verify the Hexclave docs upload
+        if: ${{ !cancelled() && matrix.shard == 1 && (needs.changes.result != 'success' || needs.changes.outputs.docs == 'true') }}
+        run: |
+          npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+          infra/docs/deploy.sh build
+          node infra/hexclave-cli/check-docs.mjs
       - name: Verify pinned official plugin artifacts
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.pin == 'true') }}
+        if: ${{ !cancelled() && matrix.shard == 1 && (needs.changes.result != 'success' || needs.changes.outputs.pin == 'true') }}
         run: |
           set -euo pipefail
           python3 -c 'import json; [print(p["name"], k) for p in json.load(open("apps/browser/official-plugins.json"))["plugins"] for k, a in p["artifacts"].items() if a.get("sha256")]' | while read -r name key; do
             python3 scripts/release/official-plugins.py fetch "$name" "$key" "$RUNNER_TEMP/official-$name-$key"
           done
       - name: ArdiaCore prerender posts C++ test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: |
           c++ -std=c++20 -Wall -Werror packages/ardiacore/tests/prerender-posts.test.cc -o "$RUNNER_TEMP/ardiacore-prerender-posts-test"
           "$RUNNER_TEMP/ardiacore-prerender-posts-test"
       - name: Vouch and stale tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs .github/land/nudge.test.cjs
 
   phone:
     name: phone typecheck and node tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.phone == 'true') }}
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.phone == 'true') }}
     concurrency:
       group: checks-phone-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/phone
     steps:
+      - name: Parallel checkout
+        working-directory: .
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:

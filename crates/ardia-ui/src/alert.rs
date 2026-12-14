@@ -1,3 +1,8 @@
+#[cfg(target_os = "linux")]
+mod prompt;
+#[cfg(target_os = "linux")]
+pub use prompt::install_prompt_builder;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -361,6 +366,7 @@ pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         kind: crate::window::floating_kind(),
         is_resizable: false,
         is_minimizable: false,
+        app_id: Some(crate::window::WindowClass::Main.app_id()),
         ..WindowOptions::default()
     }
 }

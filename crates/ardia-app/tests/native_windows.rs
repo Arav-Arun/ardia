@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -23,31 +25,7 @@ mod macos {
     use objc2::{class, msg_send};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    struct Run {
-        failures: Vec<String>,
-        passed: usize,
-    }
-
-    impl Run {
-        fn check(&mut self, name: &str, ok: bool) {
-            if ok {
-                self.passed += 1;
-                eprintln!("ok   {name}");
-            } else {
-                eprintln!("FAIL {name}");
-                self.failures.push(name.to_owned());
-            }
-        }
-    }
-
-    fn pump(slice: Duration) {
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-            let until: *mut AnyObject =
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: slice.as_secs_f64()];
-            let _: () = msg_send![run_loop, runUntilDate: until];
-        }
-    }
+    use crate::common::native::{Run, pump};
 
     fn window(x: f64, y: f64, w: f64, h: f64, style: usize) -> *mut AnyObject {
         unsafe {
@@ -97,7 +75,7 @@ mod macos {
         std::rc::Rc::new(|_, _, _| {})
     }
 
-    fn coordinator() -> Arc<AppCoordinator> {
+    fn unstarted_coordinator() -> Arc<AppCoordinator> {
         let store = Arc::new(BrowserStore::in_memory(
             BrowserState::from_session(
                 SessionData::fresh(LoadOptions::default()),
@@ -106,7 +84,11 @@ mod macos {
             IdGen::with_launch("native-windows"),
         ));
         let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
+        AppCoordinator::new(store, engine, CoordinatorConfig::default())
+    }
+
+    fn coordinator() -> Arc<AppCoordinator> {
+        let app = unstarted_coordinator();
         app.set_waker(|| {});
         app.start();
         app.pump();
@@ -508,8 +490,8 @@ mod macos {
         );
         let placed = frame(settings);
         let moved = NSRect::new(
-            NSPoint::new(placed.origin.x + 40.0, placed.origin.y - 30.0),
-            placed.size,
+            NSPoint::new(placed.origin.x + 30.0, placed.origin.y + 10.0),
+            NSSize::new(placed.size.width - 60.0, placed.size.height - 40.0),
         );
         unsafe {
             let _: () = msg_send![settings, setFrame: moved, display: false];
@@ -835,19 +817,8 @@ mod macos {
         let drop_host = view();
         let drop_native = window(60.0, 60.0, 500.0, 400.0, TITLED);
         let dropped_with_shelf = autoreleasepool(|_| {
-            let app = coordinator();
-            let opened = app
-                .dispatch_action(Action::OpenWindow {
-                    kind: WindowKind::Main,
-                    profile: None,
-                    url: Some("https://drop-shelf.example/".into()),
-                    frame: None,
-                })
-                .expect("window")
-                .window
-                .expect("window id");
-            app.pump();
-            let engine_window = app.engine_window(&opened).expect("engine window");
+            let app = unstarted_coordinator();
+            let engine_window = ardia_engine::EngineWindowId::from_raw(43).unwrap();
             let page = view();
             app.host_engine_window(
                 engine_window,
@@ -861,8 +832,10 @@ mod macos {
                 false,
             );
             let weak = Weak::from_retained(&page);
+            assert_eq!(mac::shelf_count(), 1);
+            assert_eq!(mac::parked_count(), 1);
             app.begin_shutdown();
-            drop(app);
+            drop(Arc::try_unwrap(app).expect("the shelf fixture owns the coordinator"));
             weak
         });
         run.check(

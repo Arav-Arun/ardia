@@ -34,6 +34,18 @@ impl Entry {
         }
     }
 
+    pub fn most_recent_tab(&self, active: Option<&TabId>) -> Option<&Tab> {
+        let rank = |tab: &&Tab| (Some(&tab.id) == active, tab.last_active_at);
+        match self {
+            Entry::Tab { tab, .. } => Some(tab),
+            Entry::Split { tabs, .. } => tabs.iter().map(Arc::as_ref).max_by_key(rank),
+            Entry::Group { children, .. } => children
+                .iter()
+                .filter_map(|child| child.most_recent_tab(active))
+                .max_by_key(rank),
+        }
+    }
+
     pub fn tab_count(&self) -> usize {
         match self {
             Entry::Tab { .. } => 1,
@@ -68,10 +80,6 @@ pub struct Sections {
 }
 
 impl Sections {
-    pub fn unpinned_count(&self) -> usize {
-        self.unpinned.iter().map(Entry::tab_count).sum()
-    }
-
     pub fn ordered_tabs(&self) -> Vec<TabId> {
         let mut out: Vec<TabId> = self.tiles.iter().map(|t| t.id.clone()).collect();
         for entry in self.pinned.iter().chain(&self.unpinned) {
@@ -368,12 +376,35 @@ pub fn entry_holds(entry: &Entry, tab: &TabId) -> bool {
     }
 }
 
+thread_local! {
+    static FOLDED_PIN_KEPT: std::cell::RefCell<Option<TabId>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn with_folded_pin_kept<R>(tab: Option<&TabId>, run: impl FnOnce() -> R) -> R {
+    if tab.is_none() {
+        return run();
+    }
+    struct Restore(Option<TabId>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOLDED_PIN_KEPT.with(|kept| kept.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(FOLDED_PIN_KEPT.with(|kept| kept.replace(tab.cloned())));
+    run()
+}
+
 fn page_active(state: &BrowserState, window: &str, group: &TabGroup) -> Option<TabId> {
-    state
-        .window(window)?
-        .active_tab_ids
-        .get(&group.profile_id)
-        .cloned()
+    FOLDED_PIN_KEPT
+        .with(|kept| kept.borrow().clone())
+        .filter(|tab| group.tab_ids.contains(tab))
+        .or_else(|| {
+            state
+                .window(window)?
+                .active_tab_ids
+                .get(&group.profile_id)
+                .cloned()
+        })
 }
 
 pub fn kept_children(
@@ -556,6 +587,56 @@ mod tests {
         setting(&mut world, "newTabOpens", "page".into());
         setting(&mut world, "minimalismMode", true.into());
         assert_eq!(listed(&world), (false, false));
+    }
+
+    #[test]
+    fn a_blank_tab_a_page_opened_stays_listed_when_new_tab_opens_the_bar() {
+        let mut world = World::new();
+        let window = world
+            .act(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some("https://docs.example".into()),
+                frame: None,
+            })
+            .window
+            .expect("a window");
+        world.act(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("newTabOpens", "commandBar"),
+            from_sync: false,
+        });
+        let page = world
+            .state
+            .active_tab(window.as_str())
+            .expect("the page")
+            .id
+            .clone();
+        let popup = world
+            .act(Action::NewTab {
+                window: window.clone(),
+                tab: NewTab {
+                    opener: Some(page),
+                    by_page: true,
+                    ..NewTab::default()
+                },
+            })
+            .tab
+            .expect("a popup");
+        let listed = world.state.tab(popup.as_str()).expect("listed").clone();
+        assert!(listed.url.is_empty());
+        assert!(!world.state.is_empty_card_tab(&listed));
+        assert!(!world.state.hidden_empty_card(&listed));
+        assert!(
+            shared_sections(&world.state, window.as_str())
+                .unpinned
+                .iter()
+                .flat_map(Entry::tab_ids)
+                .any(|id| id == popup),
+            "a page's popup is a real tab in the sidebar"
+        );
+        let card = tab(&mut world, &window, "");
+        let card = world.state.tab(card.as_str()).expect("card").clone();
+        assert!(world.state.hidden_empty_card(&card));
     }
 
     #[test]

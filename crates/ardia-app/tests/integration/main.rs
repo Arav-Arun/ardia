@@ -1,3 +1,7 @@
+#[path = "../common/mod.rs"]
+mod common;
+
+mod apply_closes;
 mod capture_target;
 mod content_blocker;
 mod coordinator;
@@ -36,6 +40,8 @@ mod gpui_chaos_lifecycle;
 #[path = "chaos_support/native_contracts.rs"]
 mod gpui_chaos_native_contracts;
 
+#[cfg(unix)]
+mod challenge;
 #[cfg(unix)]
 mod control_areas;
 #[cfg(unix)]

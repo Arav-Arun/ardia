@@ -3,6 +3,7 @@ const GATE_WORKFLOW = "Land";
 const ACTIONS_APP = "github-actions";
 const ANCHOR_WORKFLOW = "Conventions";
 const ANCHOR_EVENT = "pull_request";
+const ANCHOR_VOUCH_JOB = "gate";
 const RETIRED_WORKFLOWS = new Map([["Linked issue", "pull_request_target"]]);
 const ISSUE_EXEMPT_BOTS = new Set(["dependabot"]);
 const TRUSTED = "vouch:trusted";
@@ -11,14 +12,12 @@ const GREPTILE_CHECK = "Greptile Review";
 const HOLD = "hold";
 const LAND = "land";
 const GREPTILE_WAIVED = "greptile-waived";
-const VISUAL_PROOF_WAIVED = "visual-proof-waived";
 const UNVOUCHED = "vouch:unvouched";
 const DENOUNCED = "vouch:denounced";
 const LABEL_SPECS = [
   { name: LAND, color: "0e8a16", description: "The author says this PR is done: the Land gate may pass and auto-merge may land it" },
   { name: HOLD, color: "d93f0b", description: "Don't merge yet: the Land gate fails while this label is on" },
   { name: GREPTILE_WAIVED, color: "ededed", description: "Land without a Greptile review of the head" },
-  { name: VISUAL_PROOF_WAIVED, color: "ededed", description: "Land a change to UI files without before/after screenshots or a video" },
 ];
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
 const FAILED_STATES = new Set(["FAILURE", "ERROR"]);
@@ -52,6 +51,11 @@ const UI_AREAS = [
   { prefix: "apps/phone/assets/", kinds: /\.(?:png|jpe?g|webp|gif|svg|ttf|otf)$/ },
   { prefix: "apps/phone/ios/", kinds: /\.(?:swift|storyboard|xib|png|jpe?g|webp|svg)$/ },
   { prefix: "apps/phone/android/", kinds: /\.(?:kt|java|png|jpe?g|webp|svg)$|\/res(?:-system)?\/(?:layout|drawable|values|color|anim|menu|navigation|mipmap|font)[^/]*\/[^/]+\.xml$/ },
+  { prefix: "packages/phone/src/materialSchemes.ts", kinds: /\.ts$/ },
+  { prefix: "packages/phone/android/", kinds: /^packages\/phone\/android\/(?:ardia-design\/src\/main\/java\/.+\.kt|(?:ardia-design\/src\/main\/res|res-launcher|res-system)\/(?:layout|drawable|values|color|anim|menu|navigation|mipmap|font)[^/]*\/[^/]+\.xml)$/ },
+  { prefix: "packages/shaders/src/", kinds: /\.[cm]?[jt]sx?$/, skip: /^packages\/shaders\/src\/generated\// },
+  { prefix: "packages/shaders/assets/", kinds: /\.(?:html|png|jpe?g|webp|gif|avif|svg)$/ },
+  { prefix: "packages/shaders/windows/", kinds: /\.(?:[cm]?[jt]sx?|html|png|jpe?g|webp|gif|avif|svg)$/ },
   { prefix: "apps/site/src/", kinds: /\.(?:astro|[cm]?[jt]sx?|css|svg|png|jpe?g|webp|gif|avif|woff2?|ttf|otf)$/, skip: /^apps\/site\/src\/(?:content\/release-notes\/|pages\/.*\.(?:txt|xml)\.ts$)/ },
 ];
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__|__snapshots__|androidTest)\/|(?:^|\/)tests\.rs$|\.(?:test|spec)\.[^/]+$|_tests?\.rs$|Tests?\.(?:swift|kt|java)$/;
@@ -127,6 +131,40 @@ const HEAD_PULLS_QUERY = `query($owner: String!, $name: String!, $sha: GitObject
     object(oid: $sha) { ... on Commit { associatedPullRequests(first: 50) { nodes { number state headRefOid } } } }
   }
 }`;
+
+const IP_ALLOW_LIST = /\bIP allow list enabled\b/;
+const IP_ALLOW_LIST_TOLERANT = Symbol("ipAllowListTolerant");
+const HIDDEN_PATHS_SHOWN = 5;
+const HIDDEN_FILES = "GitHub hid some of its changed files";
+
+function isIpAllowListError(item) {
+  return Boolean(item) && item.type === "FORBIDDEN" && IP_ALLOW_LIST.test(String(item.message || ""));
+}
+
+function ipAllowListData(error) {
+  const errors = error && Array.isArray(error.errors) ? error.errors : [];
+  if (!errors.length || !error.data || typeof error.data !== "object" || !errors.every(isIpAllowListError)) return null;
+  const paths = [...new Set(errors.map((item) => (Array.isArray(item.path) && item.path.length ? item.path.join(".") : "?")))];
+  const shown = paths.slice(0, HIDDEN_PATHS_SHOWN).join(", ") + (paths.length > HIDDEN_PATHS_SHOWN ? `, and ${paths.length - HIDDEN_PATHS_SHOWN} more` : "");
+  return { data: error.data, warning: `GitHub hid ${errors.length} field(s) behind another organization's IP allow list and returned the rest: ${shown}` };
+}
+
+function tolerateIpAllowList(github, warn) {
+  if (github[IP_ALLOW_LIST_TOLERANT]) return github;
+  const tolerant = Object.create(github);
+  tolerant[IP_ALLOW_LIST_TOLERANT] = true;
+  tolerant.graphql = async (query, variables) => {
+    try {
+      return await github.graphql(query, variables);
+    } catch (error) {
+      const partial = ipAllowListData(error);
+      if (!partial) throw error;
+      if (warn) warn(partial.warning);
+      return partial.data;
+    }
+  };
+  return tolerant;
+}
 
 function normalizeContext(node) {
   if (!node) return null;
@@ -576,7 +614,6 @@ function isVisualExempt(node) {
 
 function visualFacts(node) {
   if (isVisualExempt(node)) return { state: "exempt" };
-  if (labelNames(node).includes(VISUAL_PROOF_WAIVED)) return { state: "waived" };
   if (!node || typeof node.bodyHTML !== "string") return { state: "unknown", detail: "its rendered description wasn't read" };
   const repoName = (node.baseRepository && node.baseRepository.nameWithOwner) || "";
   const proof = visualProof(node.bodyHTML, repoName);
@@ -586,6 +623,7 @@ function visualFacts(node) {
   const info = files.pageInfo;
   const ui = uiFiles(files.nodes);
   if (ui.length) return { state: proof, files: ui.slice(0, NAMED_FILES), more: Boolean(info && info.hasNextPage) || ui.length > NAMED_FILES };
+  if (!files.nodes.every(Boolean)) return { state: "unknown", detail: HIDDEN_FILES };
   const count = files.nodes.length;
   const total = Number.isInteger(files.totalCount) ? files.totalCount : null;
   if (!info) return total !== null && total <= count ? { state: "unneeded" } : { state: "unknown", detail: "its changed files past the first page weren't listed" };
@@ -618,7 +656,6 @@ function storeVisual(cache, key, entry) {
 async function resolveVisual(github, repo, pull, visualCache) {
   if (!pull || !pull.visual || pull.visual.state !== "lookup") return pull;
   if (isVisualExempt(pull)) return { ...pull, visual: { state: "exempt" } };
-  if (labelNames(pull).includes(VISUAL_PROOF_WAIVED)) return { ...pull, visual: { state: "waived" } };
   if (!shouldPageVisual(pull)) return { ...pull, visual: { state: "unknown", detail: "its changed files past the first page wait until it is vouched and ready to land" } };
   const { proof } = pull.visual;
   const baseOid = pull.baseOid || pull.baseRefOid || "";
@@ -647,6 +684,7 @@ async function resolveVisual(github, repo, pull, visualCache) {
         storeVisual(visualCache, cacheKey, { state: "ui", files: listed, more: true });
         return { ...pull, visual: { state: proof, files: listed, more: true } };
       }
+      if (!files.nodes.every(Boolean)) return { ...pull, visual: { state: "unknown", detail: HIDDEN_FILES } };
       count += files.nodes.length;
       const info = files.pageInfo;
       if (!info) return { ...pull, visual: { state: "unknown", detail: "a page of its changed files came back without paging info" } };
@@ -675,17 +713,16 @@ function safeCode(text) {
   return `\`${String(text).replace(/[\r\n\t\x00-\x1f\x7f`]/g, " ")}\``;
 }
 
-function visualReason(visual, waived) {
-  if (waived || (visual && ["shown", "unneeded", "exempt", "waived"].includes(visual.state))) return {};
-  const waiver = `add \`${VISUAL_PROOF_WAIVED}\``;
+function visualReason(visual) {
+  if (visual && ["shown", "unneeded", "exempt"].includes(visual.state)) return {};
   if (!visual || visual.state === "unknown" || visual.state === "lookup") {
     const detail = visual && visual.state === "unknown" ? visual.detail : "its changed files past the first page weren't read";
-    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a video/screenshots in the PR body, or ${waiver})` };
+    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a before/after video or screenshots in the PR body)` };
   }
   const named = (visual.files || []).map(safeCode).join(", ");
   const changes = named ? `: it changes ${named}${visual.more ? " and more" : ""}` : "";
-  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body, or ${waiver}${changes}` };
-  return { fail: `${NO_PROOF} (attach a video/screenshots in the PR body or ${waiver})${changes}` };
+  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body${changes}` };
+  return { fail: `${NO_PROOF} (attach a before/after video or screenshots in the PR body)${changes}` };
 }
 
 function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], complete = true, labelsComplete = true, suitesComplete = true, issue = null, visual = null }) {
@@ -695,7 +732,7 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
   const closes = issueReason(issue);
   if (closes.fail) failures.push(closes.fail);
   if (closes.wait) waits.push(closes.wait);
-  const shows = visualReason(visual, names.has(VISUAL_PROOF_WAIVED));
+  const shows = visualReason(visual);
   if (shows.fail) failures.push(shows.fail);
   if (shows.wait) waits.push(shows.wait);
   if (names.has(HOLD)) failures.push(`On hold: remove the \`${HOLD}\` label to land`);
@@ -738,7 +775,7 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
   if (failed.size) failures.push(`Failed: ${[...failed].sort().join(", ")}`);
   if (running.size) waits.push(`Running: ${[...running].sort().join(", ")}`);
 
-  const anchor = latest.filter((context) => context.kind === "check" && context.app === ACTIONS_APP && context.workflow === ANCHOR_WORKFLOW && context.event === ANCHOR_EVENT);
+  const anchor = latest.filter((context) => context.kind === "check" && context.app === ACTIONS_APP && context.workflow === ANCHOR_WORKFLOW && context.event === ANCHOR_EVENT && context.name !== ANCHOR_VOUCH_JOB);
   if (!anchor.length) waits.push(`${ANCHOR_WORKFLOW} hasn't started on this head (a fork's workflows wait for a maintainer's approval)`);
   else if (anchor.every((context) => context.status === "COMPLETED") && !anchor.some((context) => context.conclusion === "SUCCESS")) failures.push(`${ANCHOR_WORKFLOW} didn't run on this head`);
 
@@ -815,12 +852,12 @@ function toPull(node, contexts, complete) {
     isDraft: node.isDraft,
     head: node.headRefOid,
     baseOid: node.baseRefOid || "",
-    labels: node.labels.nodes.map((labelNode) => labelNode.name),
-    labelsComplete: node.labels.totalCount === undefined || node.labels.totalCount <= node.labels.nodes.length,
+    labels: node.labels.nodes.filter(Boolean).map((labelNode) => labelNode.name),
+    labelsComplete: node.labels.nodes.every(Boolean) && (node.labels.totalCount === undefined || node.labels.totalCount <= node.labels.nodes.length),
     suites: suites.nodes.map(normalizeSuite).filter(Boolean),
-    suitesComplete: suites.totalCount === undefined || suites.totalCount <= suites.nodes.length,
+    suitesComplete: suites.nodes.every(Boolean) && (suites.totalCount === undefined || suites.totalCount <= suites.nodes.length),
     contexts: contexts.filter(Boolean),
-    complete,
+    complete: complete && contexts.every(Boolean),
     issue: issueFacts(node),
     visual: visualFacts(node),
   };
@@ -886,8 +923,14 @@ async function writeGate(github, repo, sha, contexts, verdict, core, label) {
 async function openPullsAtHead(github, repo, sha) {
   if (!/^[0-9a-f]{40}$/.test(sha || "")) return [];
   const data = await github.graphql(HEAD_PULLS_QUERY, { owner: repo.owner, name: repo.repo, sha });
-  const commit = data && data.repository && data.repository.object;
-  const nodes = (commit && commit.associatedPullRequests && commit.associatedPullRequests.nodes) || [];
+  const repository = data && data.repository;
+  if (!repository) throw new Error("GitHub hid the pull requests on this head");
+  const commit = repository.object;
+  if (!commit) return [];
+  const connection = commit.associatedPullRequests;
+  if (!connection || !Array.isArray(connection.nodes)) throw new Error("GitHub hid the pull requests on this head");
+  const nodes = connection.nodes;
+  if (!nodes.every(Boolean)) throw new Error("GitHub hid a pull request on this head");
   return nodes.filter((node) => node && node.state === "OPEN" && node.headRefOid === sha).map((node) => node.number);
 }
 
@@ -925,6 +968,12 @@ function listedNumbers(listed, sha) {
   return (listed || []).filter((item) => item && item.head && item.head.sha === sha).map((item) => item.number);
 }
 
+function pullRequestsOf(data) {
+  const connection = data && data.repository && data.repository.pullRequests;
+  if (!connection || !Array.isArray(connection.nodes) || !connection.pageInfo) throw new Error("GitHub returned no repository pull requests");
+  return connection;
+}
+
 async function sweep(github, repo, core, { now = Date.now(), dispatch }) {
   const since = now - SWEEP_DAYS * DAY_MS;
   const dispatched = [];
@@ -949,10 +998,10 @@ async function sweep(github, repo, core, { now = Date.now(), dispatch }) {
   let cursor = null;
   const byHead = new Map();
   for (let page = 0; page < 50; page += 1) {
-    const data = await github.graphql(SWEEP_QUERY, { owner: repo.owner, name: repo.repo, cursor, after: null });
-    const connection = data.repository.pullRequests;
+    const connection = pullRequestsOf(await github.graphql(SWEEP_QUERY, { owner: repo.owner, name: repo.repo, cursor, after: null }));
     let older = false;
     for (const node of connection.nodes) {
+      if (!node) continue;
       if (Date.parse(node.updatedAt) < since) {
         older = true;
         break;
@@ -971,10 +1020,9 @@ async function sweep(github, repo, core, { now = Date.now(), dispatch }) {
   }
   cursor = null;
   for (let page = 0; page < 20; page += 1) {
-    const data = await github.graphql(LIST_QUERY, { owner: repo.owner, name: repo.repo, cursor });
-    const connection = data.repository.pullRequests;
+    const connection = pullRequestsOf(await github.graphql(LIST_QUERY, { owner: repo.owner, name: repo.repo, cursor }));
     for (const node of connection.nodes) {
-      if (!node.autoMergeRequest || seenHeads.has(node.headRefOid)) continue;
+      if (!node || !node.autoMergeRequest || seenHeads.has(node.headRefOid)) continue;
       seenHeads.add(node.headRefOid);
       try {
         if (await unchanged(await readPull(github, repo, node.number, issueCache, visualCache))) continue;
@@ -1015,6 +1063,7 @@ function parseNumbers(text) {
 }
 
 async function run({ github, context, core, sha = "", numbers = "" }) {
+  github = tolerateIpAllowList(github, (message) => core && core.warning(message));
   const repo = context.repo;
   if (sha) {
     if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`"${sha.slice(0, 60)}" isn't a commit id`);
@@ -1036,6 +1085,7 @@ module.exports = {
   GATE,
   GATE_WORKFLOW,
   ANCHOR_WORKFLOW,
+  ANCHOR_VOUCH_JOB,
   HEAD_UNREAD,
   GATE_UNCONFIRMED,
   confirmedVerdict,
@@ -1044,7 +1094,6 @@ module.exports = {
   HOLD,
   LAND,
   GREPTILE_WAIVED,
-  VISUAL_PROOF_WAIVED,
   LABEL_SPECS,
   SWEEP_DAYS,
   CONTEXT_FIELDS,
@@ -1052,6 +1101,9 @@ module.exports = {
   ISSUE_FIELDS,
   VISUAL_FIELDS,
   FACT_FIELDS,
+  isIpAllowListError,
+  tolerateIpAllowList,
+  pullRequestsOf,
   closingIssueNumbers,
   issueFacts,
   resolveIssue,

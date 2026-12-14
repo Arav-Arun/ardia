@@ -412,6 +412,7 @@ impl<'a> ComposedScene<'a> {
             scene.replay_balanced(range.clone(), self.scene)?;
         }
         scene.finish();
+        scene.client_corner_radii = self.scene.client_corner_radii;
         if let Some(elapsed) = self.scene.last_animation_elapsed {
             scene.advance_animations(elapsed);
         }
@@ -1528,6 +1529,7 @@ fn ordered_plain_scene(
         }
     }
     ordered.finish();
+    ordered.client_corner_radii = scene.client_corner_radii;
     if let Some(elapsed) = scene.last_animation_elapsed {
         ordered.advance_animations(elapsed);
     }
@@ -1826,6 +1828,26 @@ pub(crate) fn dispatch_native(
         *propagate &= result.propagate;
         window.default_prevented |= result.default_prevented;
     }
+}
+
+#[doc(hidden)]
+pub fn whole_scene_layer<'a>(
+    scene: &'a Scene,
+    layers: &[ComposedSceneLayer],
+) -> Option<(usize, &'a Scene)> {
+    let mut target = None;
+    for (index, layer) in layers.iter().enumerate() {
+        if !layer.ranges.is_empty() {
+            let [range] = layer.ranges.as_slice() else {
+                return None;
+            };
+            if target.is_some() || range.start != 0 || range.end != scene.len() {
+                return None;
+            }
+            target = Some((index, scene));
+        }
+    }
+    target
 }
 
 #[cfg(test)]

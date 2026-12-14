@@ -232,6 +232,7 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
   g_engine = [[ArdiaCoreEngine alloc] init];
   AppShortcutManager::SuppressShortcutsForTesting();
 
+  WarmICloudKeychainAnswerForPrefDefaults();
   int rv = ChromeMain(argc, argv);
   g_delegate = nil;
   return rv;
@@ -267,7 +268,6 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
     completion(nil);
     return;
   }
-  ScopedICloudKeychainAnswerForPrefDefaults cached_passkey_default;
   manager->CreateProfileAsync(
       path, base::BindOnce(
                 [](void (^completion)(ArdiaCoreProfile*), Profile* profile) {
@@ -316,10 +316,12 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
 }
 
 + (void)setVideoUpscalingTestConditions:(NSDictionary<NSString*, NSNumber*>*)conditions {
+  NSNumber* on_battery = conditions[@"onBattery"];
   NSNumber* low_power = conditions[@"lowPower"];
   NSNumber* thermal = conditions[@"thermalPressure"];
   NSNumber* capturing = conditions[@"capturing"];
   ardiacore::SetVideoUpscalingTestConditions(
+      on_battery ? std::optional<bool>(on_battery.boolValue) : std::nullopt,
       low_power ? std::optional<bool>(low_power.boolValue) : std::nullopt,
       thermal ? std::optional<bool>(thermal.boolValue) : std::nullopt,
       capturing ? std::optional<bool>(capturing.boolValue) : std::nullopt);
@@ -439,6 +441,27 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
 
 + (void)setPagesPickDisplayMedia:(BOOL)pagesPick {
   ardiacore::SetPagesPickDisplayMedia(pagesPick);
+}
+
++ (BOOL)nativeDisplayPicker {
+  return ardiacore::IsNativeDisplayPickerAvailable();
+}
+
++ (void)pickNativeDisplaySource:(BOOL)window
+                     completion:(void (^)(NSString* _Nullable sourceId))completion {
+  ardiacore::PickNativeDisplaySource(
+      window, base::BindOnce(
+                  [](void (^completion)(NSString*), std::string source) {
+                    completion(source.empty() ? nil : base::SysUTF8ToNSString(source));
+                  },
+                  completion));
+}
+
++ (void)closeNativeDisplaySource:(NSString*)sourceId {
+  if (!sourceId.length) {
+    return;
+  }
+  ardiacore::CloseNativeDisplaySource(base::SysNSStringToUTF8(sourceId));
 }
 
 + (NSDictionary<NSString*, NSNumber*>*)desktopCaptureAudio {

@@ -16,10 +16,12 @@ result="$work/$from.result"
 base_zip="$work/$from.zip"
 tree="$work/$from.tree"
 started=$SECONDS
+. "$(cd "$(dirname "$0")/../lib" && pwd)/launchservices.sh"
 
 finish() {
   printf '%s\n' "$*" > "$result.part"
   mv "$result.part" "$result"
+  ardia_ls_forget "$tree"
   rm -rf "$tree"
   exit 0
 }
@@ -48,6 +50,7 @@ only_app() {
 [[ "$zip_bytes" =~ ^[1-9][0-9]*$ ]] || { echo "error: zip bytes is a positive whole number, got '$zip_bytes'" >&2; exit 2; }
 rm -f "$result"
 [ -f "$base_zip" ] || finish "failed no zip for build $from"
+ardia_ls_forget "$tree"
 rm -rf "$tree"
 mkdir -p "$tree"
 ditto -x -k "$base_zip" "$tree" 2>/dev/null || finish "failed build $from's zip doesn't unpack"
@@ -61,9 +64,17 @@ new_build="$(plutil -extract CFBundleVersion raw "$new_app/Contents/Info.plist" 
 delta_name="$new_name$new_build-$from.delta"
 delta="$work/$delta_name"
 format="$(delta_format "$old_app")"
+compression="${APPCAST_DELTA_COMPRESSION:-lzfse}"
+case "$compression" in
+  '' | default | lzfse | lzma | bzip2 | zlib | lz4 | none) ;;
+  *) finish "failed unknown APPCAST_DELTA_COMPRESSION '$compression'" ;;
+esac
 format_args=()
 [ -z "$format" ] || format_args=(--version "$format")
-echo "    delta from build $from$kinds: started${format:+, Sparkle delta format $format}"
+if [ -n "$format" ] && [ "$format" -ge 3 ] && [ -n "$compression" ] && [ "$compression" != default ]; then
+  format_args+=(--compression "$compression")
+fi
+echo "    delta from build $from$kinds: started${format:+, Sparkle delta format $format}${format_args[2]:+ (${format_args[3]})}"
 rm -f "$delta"
 if ! "$sparkle/BinaryDelta" create ${format_args[@]+"${format_args[@]}"} "$old_app" "$new_app" "$delta" >"$work/$from.log" 2>&1; then
   rm -f "$delta"
