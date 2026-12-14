@@ -22,7 +22,7 @@ use gpui::{
 };
 
 use crate::primitives::icons::{Icon, icon};
-use crate::window::chrome::Chrome;
+use crate::window::chrome::{Chrome, SidebarReveal};
 use crate::window::layout::{ChromeLayout, Rect};
 
 pub const MARK_SIZE: f32 = 100.0;
@@ -167,7 +167,7 @@ pub fn hero_geometry(c: &Chrome, page: Rect, has_results: bool) -> NtpGeometry {
 
     let incognito = c.window.kind == WindowKind::Incognito;
     let mut geometry = geometry_with_heading(page, incognito, missing_toolbar(c.layout));
-    if c.ui.hover_revealed_sidebar
+    if c.ui.sidebar_reveal == SidebarReveal::Hover
         && let Some(peek) = c.layout.peek
         && c.active
             .is_none_or(|tab| c.state.split_of(tab.id.as_str()).is_none())
