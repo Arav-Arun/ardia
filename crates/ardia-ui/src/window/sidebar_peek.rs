@@ -498,6 +498,7 @@ impl BrowserWindowView {
                 window.hold_interactive_motion();
             }
             if wanted {
+                self.ui.hover_revealed_sidebar = !self.sidebar_edge.empty.shown;
                 if !reduce && cx.power_mode() == gpui::PowerMode::LowPower {
                     ardia_telemetry::counts::count("sidebar_peeks_low_power");
                 }

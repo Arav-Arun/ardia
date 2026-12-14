@@ -29,6 +29,7 @@ pub struct ChromeUi {
     pub overlay_closed_epoch: u64,
     pub edge: bool,
     pub peek_hover: bool,
+    pub hover_revealed_sidebar: bool,
     pub sidebar_drag: Option<f32>,
     pub profile_offset: f32,
     pub profile_alpha: f32,
