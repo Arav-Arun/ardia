@@ -63,9 +63,11 @@ pub(super) fn renders_dark(view: &NSView) -> bool {
     unsafe {
         let appearance: Retained<AnyObject> = msg_send![view, effectiveAppearance];
         let dark: &NSString = NSAppearanceNameDarkAqua;
-        let names = NSArray::from_slice(&[NSAppearanceNameAqua, dark]);
-        let best: Option<Retained<NSString>> =
-            msg_send![&*appearance, bestMatchFromAppearancesWithNames: &*names];
+        thread_local! {
+            static NAMES: Retained<NSArray<NSString>> = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+        }
+        let best: Option<Retained<NSString>> = NAMES
+            .with(|names| msg_send![&*appearance, bestMatchFromAppearancesWithNames: &**names]);
         best.is_some_and(|best| *best == *dark)
     }
 }
@@ -118,6 +120,8 @@ pub(super) struct LayerStack {
     pub(super) overlay_gradient: Retained<AnyObject>,
     pub(super) gradient_group: Retained<AnyObject>,
     pub(super) grain: Retained<AnyObject>,
+    last_content: Option<LayerContent>,
+    last_scale: f64,
     grain_key: Option<(GrainTexture, u32, u64, bool)>,
     backing_fill: Cell<Option<Rgba>>,
 }
@@ -238,6 +242,34 @@ impl Backdrop {
             host.addSubview_positioned_relativeTo(&blur, NSWindowOrderingMode::Above, Some(last));
             self.blurs.push(blur);
         }
+        self.place_blurs(&frames);
+    }
+
+    pub(super) fn resize_blurs(&mut self, size: NSSize) {
+        if self.last_host_size == [size.width, size.height] {
+            return;
+        }
+        let dy = size.height - self.last_host_size[1];
+        for [_, bottom, _, _] in &mut self.holes {
+            *bottom += dy;
+        }
+        self.last_host_size = [size.width, size.height];
+        if self.fullscreen {
+            return;
+        }
+        with_disabled_actions(|| {
+            if !self.holes.is_empty() {
+                let frames = blur_frames(self.last_host_size, &self.holes);
+                if frames.len() <= self.blurs.len() {
+                    return self.place_blurs(&frames);
+                }
+                self.holes.clear();
+            }
+            self.place_blurs(&[NSRect::new(NSPoint::ZERO, size)]);
+        });
+    }
+
+    fn place_blurs(&self, frames: &[NSRect]) {
         for (index, blur) in self.blurs.iter().enumerate() {
             let frame = frames.get(index);
             if let Some(frame) = frame
@@ -306,18 +338,9 @@ impl Backdrop {
 
     pub(super) fn sync_backing(&self, is_key: bool) {
         if let Some(overlay) = &self.overlay {
-            if self.fullscreen {
-                let appearance = if renders_dark(&self.blurs[0]) {
-                    BackdropAppearance::Dark
-                } else {
-                    BackdropAppearance::Light
-                };
-                overlay
-                    .layers
-                    .set_backing(Some(appearance.opaque_material()));
-            } else {
-                overlay.layers.sync_backing(&self.blurs[0], is_key);
-            }
+            overlay
+                .layers
+                .sync_effect_backing(&self.blurs[0], is_key, self.fullscreen);
         }
     }
 
@@ -412,9 +435,10 @@ impl Overlay {
             }
         }
         self.spec = spec;
-        self.size = [size.width, size.height];
+        if std::mem::replace(&mut self.size, [size.width, size.height]) != self.size {
+            self.layers.set_size(size);
+        }
         self.scale_factor = scale_factor;
-        self.layers.set_size(size);
         let Some(spec) = spec else { return };
         let (start, end) = gradient_points(spec.gradient_angle, size.width, size.height);
         let base = self.gradients.base.unwrap_or_else(|| {
@@ -496,8 +520,29 @@ impl LayerStack {
             overlay_gradient,
             gradient_group,
             grain,
+            last_content: None,
+            last_scale: 0.,
             grain_key: None,
             backing_fill: Cell::new(None),
+        }
+    }
+
+    pub(super) fn sync_effect_backing(
+        &self,
+        effect: &NSVisualEffectView,
+        looks_key: bool,
+        opaque_behind_window: bool,
+    ) {
+        if opaque_behind_window && effect.blendingMode() == NSVisualEffectBlendingMode::BehindWindow
+        {
+            let appearance = if renders_dark(effect) {
+                BackdropAppearance::Dark
+            } else {
+                BackdropAppearance::Light
+            };
+            self.set_backing(Some(appearance.opaque_material()));
+        } else {
+            self.sync_backing(effect, looks_key);
         }
     }
 
@@ -548,18 +593,40 @@ impl LayerStack {
     }
 
     pub(super) fn set_content(&mut self, content: &LayerContent, scale_factor: f64) {
-        unsafe {
-            let _: () = msg_send![&*self.gradient_group, setOpacity: content.group_opacity];
-            set_layer_color(
-                &self.base,
-                content.tint.map(|tint| ns_color(tint, false)).as_deref(),
-            );
-            set_gradient(&self.gradient, content.base.as_ref(), content.display_p3);
-            set_gradient(
-                &self.overlay_gradient,
-                content.overlay.as_ref(),
-                content.display_p3,
-            );
+        let changed = self.last_content.as_ref() != Some(content);
+        if !changed && self.last_scale == scale_factor {
+            return;
+        }
+        self.last_scale = scale_factor;
+        if changed {
+            let previous = self.last_content.replace(*content);
+            let gradient_changed = |gradient: fn(&LayerContent) -> Option<BackdropGradient>| {
+                previous.is_none_or(|previous| {
+                    previous.display_p3 != content.display_p3
+                        || gradient(&previous) != gradient(content)
+                })
+            };
+            unsafe {
+                if previous.is_none_or(|previous| previous.group_opacity != content.group_opacity) {
+                    let _: () = msg_send![&*self.gradient_group, setOpacity: content.group_opacity];
+                }
+                if previous.is_none_or(|previous| previous.tint != content.tint) {
+                    set_layer_color(
+                        &self.base,
+                        content.tint.map(|tint| ns_color(tint, false)).as_deref(),
+                    );
+                }
+                if gradient_changed(|content| content.base) {
+                    set_gradient(&self.gradient, content.base.as_ref(), content.display_p3);
+                }
+                if gradient_changed(|content| content.overlay) {
+                    set_gradient(
+                        &self.overlay_gradient,
+                        content.overlay.as_ref(),
+                        content.display_p3,
+                    );
+                }
+            }
         }
         let grain = content.grain;
         let grain_key = (
@@ -638,14 +705,11 @@ unsafe fn set_gradient(layer: &AnyObject, gradient: Option<&BackdropGradient>, d
 }
 
 fn gradient_color(color: Rgba, display_p3: bool) -> Option<impl Deref<Target = CGColor>> {
-    let name = unsafe {
-        if display_p3 {
-            kCGColorSpaceExtendedDisplayP3
-        } else {
-            kCGColorSpaceExtendedSRGB
-        }
-    };
-    let space = CGColorSpace::with_name(Some(name))?;
+    type Space = Option<Box<dyn Deref<Target = CGColorSpace>>>;
+    thread_local! {
+        static SRGB: Space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB })).map(|space| Box::new(space) as _);
+        static P3: Space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedDisplayP3 })).map(|space| Box::new(space) as _);
+    }
     let finite = |value: f32| {
         if value.is_finite() {
             f64::from(value)
@@ -659,7 +723,9 @@ fn gradient_color(color: Rgba, display_p3: bool) -> Option<impl Deref<Target = C
         finite(color.b),
         finite(color.a).clamp(0., 1.),
     ];
-    unsafe { CGColor::new(Some(&space), components.as_ptr()) }
+    let space = if display_p3 { &P3 } else { &SRGB };
+    space
+        .with(|space| unsafe { CGColor::new(Some(space.as_deref()?.deref()), components.as_ptr()) })
 }
 
 fn gradient_points(angle: f32, width: f64, height: f64) -> ([f64; 2], [f64; 2]) {
@@ -981,6 +1047,51 @@ mod tests {
         assert_eq!(blur_frames(size, &holes[..7]).len(), MAX_BLURS);
         assert_eq!(blur_frames(size, &holes), [full]);
         assert!(blur_frames(size, &[[0., 0., 200., 100.]]).is_empty());
+    }
+
+    #[test]
+    fn resizing_tracks_top_anchored_pages_until_the_next_scene() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let mut backdrop = Backdrop::new(&host);
+        backdrop.set_holes(&host, vec![[200., 20., 580., 520.]], true);
+        let shown = |backdrop: &Backdrop| {
+            backdrop
+                .blurs
+                .iter()
+                .filter(|blur| !blur.isHidden())
+                .map(|blur| blur.frame())
+                .collect::<Vec<_>>()
+        };
+        for (width, height) in [(900., 625.), (720., 555.), (800., 600.)] {
+            host.setFrameSize(NSSize::new(width, height));
+            backdrop.resize_blurs(host.bounds().size);
+            assert_eq!(
+                shown(&backdrop),
+                blur_frames([width, height], &[[200., height - 580., 580., 520.]])
+            );
+        }
+        backdrop.remove();
+    }
+
+    #[test]
+    fn growing_a_covered_window_reuses_one_blur_until_layout_can_add_more() {
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(800., 600.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let mut backdrop = Backdrop::new(&host);
+        backdrop.set_holes(&host, vec![[0., 0., 800., 600.]], true);
+        assert!(backdrop.blurs[0].isHidden());
+        host.setFrameSize(NSSize::new(880., 625.));
+        backdrop.resize_blurs(host.bounds().size);
+        assert_eq!(backdrop.blurs.len(), 1);
+        assert!(!backdrop.blurs[0].isHidden());
+        assert_eq!(backdrop.blurs[0].frame(), host.bounds());
+        backdrop.set_holes(&host, vec![[0., 25., 800., 600.]], true);
+        assert_eq!(backdrop.blurs.len(), 2);
+        assert!(backdrop.blurs.iter().all(|blur| !blur.isHidden()));
+        backdrop.remove();
     }
 
     #[test]
@@ -1310,6 +1421,43 @@ mod tests {
             3_169_252_038_952_092_685,
             "{output}"
         );
+    }
+
+    #[test]
+    fn an_unchanged_size_and_gradient_write_no_layer_frames_or_stops() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let blur: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        host.addSubview(&blur);
+        let spec = BackdropLayerSpec::treatment(BackdropAppearance::Light, gpui::rgba(0xb25b6b5c));
+        let stops = [gpui::rgba(0xff0000ff), gpui::rgba(0x0000ffff)];
+        let mut overlay = Overlay::new(&host, &blur);
+        overlay.gradients = BackdropGradients::arc(200., &stops, [320., 180.]);
+        overlay.apply(Some(spec), frame.size, 2., true);
+        let marker = NSRect::new(NSPoint::new(3., 4.), NSSize::new(5., 6.));
+        let marked = NSPoint::new(0.25, 0.75);
+        unsafe {
+            let _: () = msg_send![&*overlay.layers.grain, setFrame: marker];
+            let _: () = msg_send![&*overlay.layers.gradient, setStartPoint: marked];
+        }
+        let frame_of = |layer: &AnyObject| -> NSRect { unsafe { msg_send![layer, frame] } };
+        let start_of = |layer: &AnyObject| -> NSPoint { unsafe { msg_send![layer, startPoint] } };
+
+        overlay.gradients = overlay.gradients.opacity(0.5);
+        overlay.apply(Some(spec), frame.size, 2., true);
+        assert_eq!(frame_of(&overlay.layers.grain), marker);
+        assert_eq!(start_of(&overlay.layers.gradient), marked);
+        let group_opacity: f32 = unsafe { msg_send![&*overlay.layers.gradient_group, opacity] };
+        assert_eq!(group_opacity, 0.5);
+
+        overlay.apply(Some(spec), NSSize::new(640., 90.), 2., true);
+        assert_eq!(frame_of(&overlay.layers.grain).size, NSSize::new(640., 90.));
+
+        overlay.gradients = BackdropGradients::arc(90., &stops, [640., 90.]);
+        overlay.apply(Some(spec), NSSize::new(640., 90.), 2., true);
+        assert_ne!(start_of(&overlay.layers.gradient), marked);
     }
 
     #[test]

@@ -302,7 +302,9 @@
   let blockAutoplay = false;
   let usedHere = false;
   const noteUse = (e) => {
-    if (e.isTrusted && !(e.type === "keydown" && (e.key === "Escape" || e.metaKey))) usedHere = true;
+    if (!e.isTrusted || (e.type === "keydown" && (e.key === "Escape" || e.metaKey))) return;
+    usedHere = true;
+    for (const type of ["pointerdown", "keydown"]) window.removeEventListener(type, noteUse, true);
   };
   for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, noteUse, true);
   const INHERITED_ACTIVATION_WINDOW_MS = 1000;
@@ -623,14 +625,17 @@
     };
     const loginFieldKind = (el, shown) => {
       if (!el || el.localName !== "input" || el.disabled || el.readOnly || el.hidden || el.type === "hidden") return null;
-      if (el.getBoundingClientRect().width < 80) return null;
       const auto = el.getAttribute("autocomplete") || "";
-      if (el.type === "password" || el === shown) return "password";
-      if (ONE_TIME_CODE.test(auto)) return "code";
-      if (el.type === "email" || USERNAME_TOKEN.test(auto)) return "username";
-      if (el.type !== "text" && el.type !== "tel") return null;
-      const hints = [el.name, el.id, auto, el.getAttribute("placeholder") || ""].join(" ");
-      return USERNAME_HINT.test(hints) && nearPassword(el, shown) ? "username" : null;
+      let kind = null;
+      if (el.type === "password" || el === shown) kind = "password";
+      else if (ONE_TIME_CODE.test(auto)) kind = "code";
+      else if (el.type === "email" || USERNAME_TOKEN.test(auto)) kind = "username";
+      else if (el.type === "text" || el.type === "tel") {
+        const hints = [el.name, el.id, auto, el.getAttribute("placeholder") || ""].join(" ");
+        if (USERNAME_HINT.test(hints) && nearPassword(el, shown)) kind = "username";
+      }
+      if (!kind || el.getBoundingClientRect().width < 80) return null;
+      return kind;
     };
     const startsWithFolded = (text, prefix) => {
       if (text.length < prefix.length) return false;
@@ -1125,6 +1130,7 @@
   handlers.fieldProvider = fieldProviders.configure;
   handlers.fieldFocusQuery = (message) => fieldProviders.focusQuery(message && message.query);
   handlers.fieldProviderHint = fieldProviders.hint;
+  const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
   const typedByUser = new WeakSet();
   let revealedField = null;
   let eyeField = null;
@@ -1159,6 +1165,7 @@
     revealedField = null;
     if (el.type === "text") el.type = "password";
     if (eyeButton) eyeButton.innerHTML = EYE;
+    syncEyeInput();
   };
   const ensureEye = () => {
     if (eyeHost && eyeHost.isConnected) return;
@@ -1196,49 +1203,104 @@
   const updateEye = guard(() => {
     const el = document.activeElement;
     const show = el instanceof HTMLInputElement && isPassword(el) && el.value && typedByUser.has(el) && el.getBoundingClientRect().width >= 80;
-    if (!show) return hideEye();
-    if (eyeField !== el && hasOwnToggle(el)) return hideEye();
+    if (!show) {
+      hideEye();
+      if (!(el instanceof HTMLInputElement && isPassword(el)) && !revealedField) setEyeListeners(false);
+      syncEyeInput();
+      return;
+    }
+    if (eyeField !== el && hasOwnToggle(el)) {
+      hideEye();
+      syncEyeInput();
+      return;
+    }
+    setEyeListeners(true);
     ensureEye();
     eyeField = el;
     eyeHost.style.display = "block";
     placeEye();
   });
-  document.addEventListener(
-    "input",
-    guard((e) => {
-      const el = e.target;
-      if (!(el instanceof HTMLInputElement) || !isPassword(el)) return;
-      if (!el.value) typedByUser.delete(el);
-      else if (e.isTrusted) typedByUser.add(el);
+  let eyeListening = false;
+  const onEyeInput = guard((e) => {
+    const el = e.target;
+    if (!(el instanceof HTMLInputElement) || !isPassword(el)) {
+      if (!(el instanceof HTMLInputElement)) syncEyeInput();
+      return;
+    }
+    setEyeListeners(true);
+    if (!el.value) typedByUser.delete(el);
+    else if (e.isTrusted) typedByUser.add(el);
+    updateEye();
+  });
+  const onEyeFocusOut = guard((e) => {
+    if (!eyeField && !revealedField && !(e.target instanceof HTMLInputElement && isPassword(e.target))) {
+      setEyeListeners(false);
+      return;
+    }
+    setTimeout(() => {
+      if (document.activeElement === e.target) return;
+      if (revealedField === e.target) conceal();
       updateEye();
-    }),
-    true,
-  );
-  document.addEventListener("focusin", updateEye, true);
+    }, 0);
+  });
+  const onEyeKeyDown = (e) => revealedField && e.key === "Enter" && conceal();
+  const onEyeClick = (e) => {
+    if (!revealedField || !eyeHost) return;
+    const b = e.target.closest && e.target.closest('button, input[type="submit"], [role="button"]');
+    if (b && !eyeHost.contains(b)) conceal();
+  };
+  const onEyeScroll = () => eyeField && requestAnimationFrame(placeEye);
+  const onEyeResize = () => eyeField && requestAnimationFrame(placeEye);
+  const setEyeListeners = (on) => {
+    if (on === eyeListening) return;
+    eyeListening = on;
+    const method = on ? listen : unlisten;
+    apply(method, document, ["focusout", onEyeFocusOut, true]);
+    apply(method, document, ["keydown", onEyeKeyDown, true]);
+    apply(method, document, ["click", onEyeClick, true]);
+    apply(method, window, ["scroll", onEyeScroll, { passive: true, capture: true }]);
+    apply(method, window, ["resize", onEyeResize]);
+  };
+  let eyeInputListening = false;
+  const activeIsInput = () => {
+    const active = document.activeElement;
+    return !!active && (typeof HTMLInputElement === "function" ? active instanceof HTMLInputElement : active.localName === "input");
+  };
+  const syncEyeInput = () => {
+    if (revealedField && revealedField.isConnected === false) conceal();
+    if (eyeField && eyeField.isConnected === false) hideEye();
+    const active = document.activeElement;
+    const onInput = !!active && (typeof HTMLInputElement === "function" ? active instanceof HTMLInputElement : active.localName === "input");
+    if (!eyeField && !revealedField && !(onInput && isPassword(active))) setEyeListeners(false);
+    if (!onInput && !eyeField && !revealedField) setEyeInput(false);
+  };
+  const onEyeInputFocusOut = guard(syncEyeInput);
+  const setEyeInput = (on) => {
+    if (on === eyeInputListening) return;
+    eyeInputListening = on;
+    const method = on ? listen : unlisten;
+    apply(method, document, ["input", onEyeInput, true]);
+    apply(method, document, ["focusout", onEyeInputFocusOut, true]);
+  };
+  setEyeInput(activeIsInput());
+  addEventListener("submit", conceal, true);
+  addEventListener("pagehide", conceal, true);
   document.addEventListener(
-    "focusout",
+    "focusin",
     guard((e) => {
-      setTimeout(() => {
-        if (document.activeElement === e.target) return;
-        if (revealedField === e.target) conceal();
+      const el = e.target instanceof HTMLInputElement ? e.target : document.activeElement;
+      if (el instanceof HTMLInputElement) setEyeInput(true);
+      if (el instanceof HTMLInputElement && isPassword(el)) {
+        setEyeListeners(true);
         updateEye();
-      }, 0);
+      } else if (eyeListening) {
+        updateEye();
+      } else if (eyeInputListening) {
+        syncEyeInput();
+      }
     }),
     true,
   );
-  document.addEventListener("submit", conceal, true);
-  document.addEventListener("keydown", (e) => e.key === "Enter" && conceal(), true);
-  document.addEventListener(
-    "click",
-    (e) => {
-      const b = e.target.closest && e.target.closest('button, input[type="submit"], [role="button"]');
-      if (b && eyeHost && !eyeHost.contains(b)) conceal();
-    },
-    true,
-  );
-  addEventListener("scroll", () => eyeField && requestAnimationFrame(placeEye), { passive: true, capture: true });
-  addEventListener("resize", () => eyeField && requestAnimationFrame(placeEye));
-  addEventListener("pagehide", conceal);
 
   let pageNotification = null;
   const installNotifications = () => {
@@ -1423,7 +1485,6 @@
   }
   const PO = window.PerformanceObserver;
   const disconnect = PO && PO.prototype.disconnect;
-  const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
   const raf = window.requestAnimationFrame;
   const dateNow = Date.now;
   const timeOrigin = performance.timeOrigin;
@@ -1674,17 +1735,14 @@
       }),
       true,
     );
-    addEventListener(
-      "click",
-      guard((e) => {
-        const shown = peeked;
-        if (!shown || !e.isTrusted || timeStamp(e) !== shown.stamp || !apply(includes, apply(composedPath, e, []), [shown.link])) return;
-        peeked = null;
-        apply(preventDefault, e, []);
-        apply(stopImmediatePropagation, e, []);
-      }),
-      true,
-    );
+    const consumePeekClick = guard((e) => {
+      const shown = peeked;
+      if (!shown || timeStamp(e) !== shown.stamp || !apply(includes, apply(composedPath, e, []), [shown.link])) return false;
+      peeked = null;
+      apply(preventDefault, e, []);
+      apply(stopImmediatePropagation, e, []);
+      return true;
+    });
     const defaultPrevented = getter(Event.prototype, "defaultPrevented");
     const scheduleTimeout = window.setTimeout;
     const carriesUrl = (url) => apply(test, /[?&][^=&#]*=(https?(:|%3A)(\/\/|%2F%2F))/i, [url]);
@@ -1724,40 +1782,47 @@
       const url = linkUrl(link);
       if (url && apply(test, /^https?:/i, [url])) noteOpening(url, cancelled);
     };
-    addEventListener(
-      "click",
-      guard((e) => {
-        const site = siteClick;
-        siteClick = null;
-        if (!e.isTrusted || button(e) !== 0 || altKey(e) || shiftKey(e) || metaKey(e) || ctrlKey(e)) return;
-        const hit = linkAt(e);
-        if (!peekable(hit)) return;
-        const path = apply(composedPath, e, []);
-        const forSite = !!site && timeStamp(e) === site.stamp && apply(includes, path, [site.link]);
-        const link = forSite ? site.link : hit.link;
-        const click = { event: e, notedBefore: openingsNoted, openedWindow: null };
-        clickInFlight = click;
-        let decided = false;
-        const decide = guard((ev) => {
-          if (ev !== e || decided) return;
+    const noteLinkClick = guard((e) => {
+      const site = siteClick;
+      siteClick = null;
+      if (button(e) !== 0 || altKey(e) || shiftKey(e) || metaKey(e) || ctrlKey(e)) return;
+      const hit = linkAt(e);
+      if (!peekable(hit)) return;
+      const path = apply(composedPath, e, []);
+      const forSite = !!site && timeStamp(e) === site.stamp && apply(includes, path, [site.link]);
+      const link = forSite ? site.link : hit.link;
+      const click = { event: e, notedBefore: openingsNoted, openedWindow: null };
+      clickInFlight = click;
+      let decided = false;
+      const decide = guard((ev) => {
+        if (ev !== e || decided) return;
+        decided = true;
+        if (clickInFlight === click) clickInFlight = null;
+        if (forSite && replacesPage(link)) return peekSiteLink(e, link);
+        noteNewTabLink(e, link, click);
+      });
+      apply(listen, window, ["click", decide]);
+      apply(scheduleTimeout, window, [
+        guard(() => {
+          apply(unlisten, window, ["click", decide]);
+          if (decided) return;
           decided = true;
           if (clickInFlight === click) clickInFlight = null;
-          if (forSite && replacesPage(link)) return peekSiteLink(e, link);
+          if (forSite && replacesPage(link)) return trace("the click never reached the window", {});
           noteNewTabLink(e, link, click);
-        });
-        apply(listen, window, ["click", decide]);
-        apply(scheduleTimeout, window, [
-          guard(() => {
-            apply(unlisten, window, ["click", decide]);
-            if (decided) return;
-            decided = true;
-            if (clickInFlight === click) clickInFlight = null;
-            if (forSite && replacesPage(link)) return trace("the click never reached the window", {});
-            noteNewTabLink(e, link, click);
-          }),
-          0,
-        ]);
-      }),
+        }),
+        0,
+      ]);
+    });
+    addEventListener(
+      "click",
+      (e) => {
+        if (!e.isTrusted) {
+          siteClick = null;
+          return;
+        }
+        if (!consumePeekClick(e)) noteLinkClick(e);
+      },
       true,
     );
     const userActivationOf = window.Navigator && Object.getOwnPropertyDescriptor(Navigator.prototype, "userActivation");
@@ -1783,7 +1848,16 @@
           if (peekable({ link, url, path: [link] })) noteOpening(url);
         });
       });
+      const isLink = (el) => {
+        try {
+          const name = localName(el);
+          return name === "a" || name === "area";
+        } catch {
+          return false;
+        }
+      };
       const click = asNative(clickDescriptor.value, (target, self, args) => {
+        if (!isLink(self)) return apply(target, self, args);
         const settle = watchScriptedLinkClick(self);
         try {
           return apply(target, self, args);
@@ -2144,6 +2218,10 @@
   const NativeMutationObserver = window.MutationObserver;
   const after = (fn, ms) => apply(setTimer, window, [fn, ms]);
   const nextFrame = (fn) => apply(raf, window, [fn]);
+  const idleCallback = window.requestIdleCallback;
+  const THEME_IDLE_WAIT_MS = 1000;
+  const whenIdle = (fn) =>
+    typeof idleCallback === "function" ? apply(idleCallback, window, [fn, { timeout: THEME_IDLE_WAIT_MS }]) : fn();
   let metaMedia = [];
   let metaMediaKey = "";
   const watchMetaMedia = (queries, onChange) => {
@@ -2281,7 +2359,7 @@
     });
     for (const el of [document.documentElement, document.body])
       if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
-    for (const ms of [300, 1000, 3000]) after(scheduleTheme, ms);
+    for (const ms of [300, 1000, 3000]) after(() => whenIdle(scheduleTheme), ms);
   };
   onReady(startTheme);
   const resendTheme = () => {
@@ -2293,17 +2371,14 @@
   document.addEventListener("prerenderingchange", resendTheme);
   addEventListener("load", scheduleTheme);
   let scrollSampleQueued = false;
-  let scrollSampledAt = -Infinity;
   let scrolledPastTop = false;
   let scrollSettle = 0;
   let scrollSettled = false;
   const sampleScroll = guard((settled) => {
     if (!document.documentElement || (cachedMetaColor() && !lightMetaOnDarkPage)) return;
     const past = window.scrollY > 4;
-    const now = performance.now();
-    if (!settled && past === scrolledPastTop && now - scrollSampledAt < 150) return;
+    if (!settled && past === scrolledPastTop) return;
     scrolledPastTop = past;
-    scrollSampledAt = now;
     reportTheme();
   });
   const queueScrollSample = () => {
@@ -2318,14 +2393,16 @@
       }, 0),
     );
   };
-  const scrollTheme = () => {
+  const scrollTheme = (e) => {
     if (metaCache && !lightMetaOnDarkPage) return;
     apply(clearTimer, window, [scrollSettle]);
     scrollSettle = after(() => {
       scrollSettled = true;
       queueScrollSample();
     }, 150);
-    queueScrollSample();
+    const target = e && e.target;
+    const pageScrolled = target === document || target === document.documentElement || target === document.scrollingElement;
+    if (pageScrolled && window.scrollY > 4 !== scrolledPastTop) queueScrollSample();
   };
   addEventListener("scroll", scrollTheme, { passive: true, capture: true });
   addEventListener("resize", scheduleTheme);
@@ -2523,16 +2600,18 @@
     direction.undirected();
     noteInput();
   };
+  const noteTrustedUndirectedInput = (e) => e.isTrusted && noteUndirectedInput();
   addEventListener(
     "wheel",
     (e) => {
+      if (!e.isTrusted) return;
       direction.wheeled(e.deltaX, e.deltaY, e.ctrlKey);
       noteInput();
     },
     { passive: true, capture: true },
   );
-  for (const type of ["keydown", "mousedown", "touchstart"]) addEventListener(type, noteUndirectedInput, { passive: true, capture: true });
-  addEventListener("mousemove", (e) => e.buttons && noteUndirectedInput(), { passive: true, capture: true });
+  for (const type of ["keydown", "mousedown", "touchstart"]) addEventListener(type, noteTrustedUndirectedInput, { passive: true, capture: true });
+  addEventListener("mousemove", (e) => e.isTrusted && e.buttons && noteUndirectedInput(), { passive: true, capture: true });
   const measureScroll = guard(() => {
     const target = scrollTarget;
     scrollTarget = null;

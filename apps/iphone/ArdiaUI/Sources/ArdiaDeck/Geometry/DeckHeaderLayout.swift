@@ -24,6 +24,10 @@ nonisolated public struct DeckHeaderLayout: Hashable, Sendable {
     available = max(visible - Self.inset - Self.trailing, 0)
   }
 
+  public func shifted(by dx: CGFloat) -> DeckHeaderLayout {
+    DeckHeaderLayout(cardLeft: left - Self.inset + dx, visible: available + Self.inset + Self.trailing)
+  }
+
   public var closeReveal: CGFloat {
     min(max((available - Self.closeShownFrom) / Self.iconFade + 1, 0), 1)
   }
@@ -49,6 +53,12 @@ extension DeckGeometry {
   public func header(_ relative: CGFloat, isLast: Bool) -> DeckHeaderLayout {
     let frame = cardFrame(relative)
     return DeckHeaderLayout(cardLeft: frame.minX, visible: visibleWidth(relative, isLast: isLast))
+  }
+
+  func closeIndex(at point: CGPoint, count: Int, scroll: CGFloat) -> Int? {
+    guard count > 0 else { return nil }
+    let index = Self.focusedIndex(scroll: scroll, count: count)
+    return closeHit(CGFloat(index) - scroll, isLast: index == count - 1, at: point) ? index : nil
   }
 
   public func closeHit(_ relative: CGFloat, isLast: Bool, at point: CGPoint, lift: CGFloat = 0) -> Bool {

@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +45,8 @@ import com.ardia.android.browse.Browser
 import com.ardia.android.telemetry.Counted
 import com.ardia.android.telemetry.NativeTelemetry
 import com.ardia.android.theme.MaterialType
+import com.ardia.design.BrandPalette
+import com.ardia.design.Corners
 import com.ardia.phone.AppIconAlias
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,14 +110,18 @@ private suspend fun loadChoices(context: Context): IconChoices = withContext(Dis
 }
 
 @Composable
-internal fun AppIconGroup() {
+internal fun offeredAppIcon(): String? {
     val context = LocalContext.current
+    val choices by produceState<IconChoices?>(null, context) { value = loadChoices(context) }
+    return choices?.takeIf { icons -> icons.offered.any { it.id != "default" } }?.current
+}
+
+@Composable
+internal fun AppIconGroup() {
     val push = LocalSettingsPush.current
-    val choices by produceState<IconChoices?>(null) { value = loadChoices(context) }
-    val shown = choices ?: return
-    if (shown.offered.none { it.id != "default" }) return
+    val current = offeredAppIcon() ?: return
     SettingsGroup {
-        item { SettingsNavRow(AppIconWords.title, value = summaryOf(shown.current)) { push(SettingsPane.AppIcon) } }
+        item { SettingsNavRow(AppIconWords.title, value = summaryOf(current)) { push(SettingsPane.AppIcon) } }
     }
 }
 
@@ -170,8 +175,8 @@ internal fun AppIconPane(browser: Browser) {
 @Composable
 private fun StyleSwitch(minimal: Boolean, onShow: (Boolean) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val track = RoundedCornerShape((SEGMENT_HEIGHT / 2).dp)
-    val thumb = RoundedCornerShape(((SEGMENT_HEIGHT - SEGMENT_INSET * 2) / 2).dp)
+    val track = Corners.pill
+    val thumb = Corners.pill
     Row(
         Modifier
             .fillMaxWidth()
@@ -205,7 +210,7 @@ private fun IconChoice(alias: AppIconAlias, selected: Boolean, onClick: () -> Un
     Column(
         Modifier
             .heightIn(min = 56.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(Corners.tile)
             .selectable(selected, role = Role.RadioButton, onClick = onClick)
             .semantics { contentDescription = spokenNameOf(alias.id) }
             .padding(vertical = 4.dp),
@@ -215,7 +220,7 @@ private fun IconChoice(alias: AppIconAlias, selected: Boolean, onClick: () -> Un
         Box(
             Modifier
                 .size((TILE + ringInset * 2).dp)
-                .then(if (selected) Modifier.border(RING_STROKE.dp, scheme.primary, RoundedCornerShape((corner + ringInset).dp)) else Modifier),
+                .then(if (selected) Modifier.border(RING_STROKE.dp, scheme.primary, Corners.of((corner + ringInset).dp)) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             IconPicture(alias.iconResource)
@@ -236,7 +241,7 @@ private fun IconPicture(resource: Int) {
     val context = LocalContext.current
     val side = with(LocalDensity.current) { TILE.dp.roundToPx() }
     val picture by produceState<ImageBitmap?>(null, resource, side) { value = withContext(Dispatchers.IO) { drawIcon(context, resource, side) } }
-    Box(Modifier.size(TILE.dp).clip(RoundedCornerShape((TILE * CORNER).dp)).background(Color(0xFFF8F3E1))) {
+    Box(Modifier.size(TILE.dp).clip(Corners.of((TILE * CORNER).dp)).background(BrandPalette.iconCream)) {
         picture?.let { Image(it, contentDescription = null, modifier = Modifier.size(TILE.dp)) }
     }
 }

@@ -115,21 +115,22 @@ private fun settingFlag(browser: Browser, key: SettingKey, fallback: Boolean): B
     return (values[key] as? SettingValue.Bool)?.v1 ?: fallback
 }
 
-private fun browserRoles(context: Context): RoleManager? = context.getSystemService(RoleManager::class.java)?.takeIf { it.isRoleAvailable(RoleManager.ROLE_BROWSER) }
+internal fun offeredBrowserRole(context: Context): RoleManager? = context.getSystemService(RoleManager::class.java)?.takeIf {
+    it.isRoleAvailable(RoleManager.ROLE_BROWSER) && !it.isRoleHeld(RoleManager.ROLE_BROWSER)
+}
 
 @Composable
 internal fun GeneralPane(browser: Browser, open: (SettingsPane) -> Unit) {
     val context = LocalContext.current
-    val roles = remember { browserRoles(context) }
-    var isDefault by remember { mutableStateOf(roles?.isRoleHeld(RoleManager.ROLE_BROWSER) == true) }
+    var offeredRole by remember(context) { mutableStateOf(offeredBrowserRole(context)) }
     val askDefault = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        isDefault = roles?.isRoleHeld(RoleManager.ROLE_BROWSER) == true
+        offeredRole = offeredBrowserRole(context)
     }
     val clearsOnExit = settingFlag(browser, SettingKey.CLEAR_DATA_ON_EXIT, false)
     val settings by browser.store.settingValues.collectAsState()
     val explicitSettings by browser.store.explicitSettings.collectAsState()
     val appLinks = AppLinks.choice(settings, explicitSettings)
-    if (roles != null && !isDefault) {
+    offeredRole?.let { roles ->
         SettingsGroup(header = "Default browser") {
             item {
                 SettingsNavRow("Default browser", detail = "Make Ardia your default browser.") {
@@ -240,8 +241,10 @@ internal fun SearchPane(browser: Browser, open: (SettingsPane) -> Unit) {
     val engineId = settingText(browser, SettingKey.SEARCH_ENGINE, "google")
     val suggestions = settingFlag(browser, SettingKey.SEARCH_SUGGESTIONS, true)
     val engineName = remember(engineId) { browser.store.omnibox.currentEngine().name }
+    val siteCount = remember { runCatching { browser.store.omnibox.siteSearches().size }.getOrDefault(0) }
     SettingsGroup(header = "Search engine") {
         item { SettingsNavRow("Search engine", value = engineName) { open(SettingsPane.SearchEngine) } }
+        item { SettingsNavRow(SiteSearchWords.title, value = SiteSearchWords.count(siteCount)) { open(SettingsPane.CustomSiteSearches) } }
         item {
             SettingsToggleRow("Search suggestions", suggestions, detail = "Suggestions from your search engine as you type.") {
                 browser.store.setFlag(SettingKey.SEARCH_SUGGESTIONS, it)

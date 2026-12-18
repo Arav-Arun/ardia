@@ -157,7 +157,7 @@ pub(crate) struct NativeViewState {
     resting_offset: Cell<Point<ScaledPixels>>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
-    shown_hitbox: Cell<Option<HitboxId>>,
+    shown_hitbox: Cell<Option<(HitboxId, usize)>>,
     corner_radii: Cell<Corners<Pixels>>,
     hole_radii: Cell<Corners<Pixels>>,
     /// The hitbox of the element that holds the shown occurrence, which a
@@ -191,6 +191,28 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        Ok(Self::from_attachment(id, attachment, window, cx))
+    }
+
+    #[allow(missing_docs)]
+    pub fn try_adopt_staged(
+        view: NonNull<c_void>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Option<Self>> {
+        let id = NativeViewId(window.next_native_view_id);
+        let attachment = window
+            .platform_window
+            .try_adopt_staged_native_view(id, view)?;
+        Ok(attachment.map(|attachment| Self::from_attachment(id, attachment, window, cx)))
+    }
+
+    fn from_attachment(
+        id: NativeViewId,
+        attachment: Box<dyn Any>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         window.next_native_view_id += 1;
         let state = Rc::new(NativeViewState {
             id,
@@ -208,7 +230,7 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Self(state)
     }
 }
 
@@ -216,6 +238,10 @@ impl NativeView {
     #[allow(missing_docs)]
     pub fn id(&self) -> NativeViewId {
         self.0.id
+    }
+
+    pub(crate) fn window_handle(&self) -> AnyWindowHandle {
+        self.0.window
     }
 
     /// Sets the color shown where the view has not caught up with its element.
@@ -330,13 +356,13 @@ impl Element for NativeViewElement {
         // after the first one has gone. An occurrence that is clipped away
         // paints nothing, and doesn't count as the first.
         let is_visible = !window.visible_native_view_bounds(bounds).is_empty();
-        let is_shown_elsewhere = state.shown_hitbox.get().is_some_and(|shown| {
-            window
-                .next_frame
-                .hitboxes
-                .iter()
-                .any(|hitbox| hitbox.id == shown)
-        });
+        let hitboxes = &window.next_frame.hitboxes;
+        let is_shown_elsewhere = is_visible
+            && state.shown_hitbox.get().is_some_and(|(shown, index)| {
+                hitboxes.get(index).is_some_and(|hitbox| hitbox.id == shown)
+                    || (!window.next_frame.fast_composition_input.all_fresh(hitboxes)
+                        && hitboxes.iter().any(|hitbox| hitbox.id == shown))
+            });
         let shows_view = is_visible && !is_shown_elsewhere;
         let behavior = if shows_view {
             HitboxBehavior::BlockMouse
@@ -380,7 +406,9 @@ impl Element for NativeViewElement {
         }
         if shows_view {
             crate::fast::composition::note_native_view_placement(window);
-            state.shown_hitbox.set(Some(hitbox.id));
+            state
+                .shown_hitbox
+                .set(Some((hitbox.id, window.next_frame.hitboxes.len() - 1)));
             state.holder_hitbox.set(holder);
         }
         Some(hitbox)
@@ -471,6 +499,10 @@ impl Element for NativeViewElement {
 }
 
 impl Window {
+    pub(crate) fn has_native_view_handles(&self) -> bool {
+        !self.native_views.is_empty()
+    }
+
     #[allow(missing_docs)]
     pub fn native_view_area(&self) -> Option<Bounds<Pixels>> {
         if self.client_corner_radii == Corners::default()
@@ -542,7 +574,7 @@ impl Window {
     /// and the element that holds it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let mut see_through: Option<HitboxId> = None;
-        let drag_previews = self.rendered_frame.drag_preview_hitboxes.clone();
+        let drag_previews = &self.rendered_frame.drag_preview_hitboxes;
         for (index, hitbox) in self.rendered_frame.hitboxes.iter().enumerate().rev() {
             if drag_previews.contains(&index) {
                 continue;
@@ -1010,25 +1042,29 @@ fn corners_outside(
             (bottom - reach).max(top)..bottom
         };
         for y in rows {
-            let columns: Vec<i32> = if from_left {
-                (left..(left + reach).min(right)).collect()
+            let count = (0..reach.min(right - left))
+                .take_while(|offset| {
+                    let x = if from_left {
+                        left + offset
+                    } else {
+                        right - 1 - offset
+                    };
+                    !view.contains(center(x, y))
+                })
+                .count() as i32;
+            let columns = if from_left {
+                left..left + count
             } else {
-                ((right - reach).max(left)..right).rev().collect()
+                right - count..right
             };
-            let mut outside: Vec<i32> = columns
-                .into_iter()
-                .take_while(|&x| !view.contains(center(x, y)))
+            let mut outside = columns
                 .filter(|&x| window_takes_input(below, center(x, y)))
-                .collect();
-            outside.sort_unstable();
-            let mut runs: Vec<(i32, i32)> = Vec::new();
-            for x in outside {
-                match runs.last_mut() {
-                    Some((_, end)) if *end == x => *end = x + 1,
-                    _ => runs.push((x, x + 1)),
+                .peekable();
+            while let Some(start) = outside.next() {
+                let mut end = start + 1;
+                while outside.next_if_eq(&end).is_some() {
+                    end += 1;
                 }
-            }
-            for (start, end) in runs {
                 let row = Bounds {
                     origin: crate::point(px(start as f32), px(y as f32)),
                     size: crate::size(px((end - start) as f32), px(1.)),
@@ -2909,7 +2945,7 @@ mod tests {
                                 }),
                             text => source.external_drag_payload(move |_: &(), _, _| {
                                 resolved.set(resolved.get() + 1);
-                                Some(text.clone())
+                                ready.get().then(|| text.clone())
                             }),
                         }),
                 )
@@ -3125,5 +3161,341 @@ mod tests {
             vec!["hello".to_owned()]
         );
         assert_eq!(resolved.get(), 1);
+    }
+
+    fn still_dragging_inside(
+        cx: &mut TestAppContext,
+        window: WindowHandle<DragOverNativeView>,
+    ) -> bool {
+        window.update(cx, |_, _, cx| cx.has_active_drag()).unwrap()
+    }
+
+    #[gpui::test]
+    fn a_drag_held_as_the_app_is_left_hands_off_to_the_platform_where_it_is(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "the platform keeps the files following the pointer into the app switched to"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the platform owns the drag"
+        );
+        let (text_window, text_platform_window, _) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        text_platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            text_platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert!(!still_dragging_inside(cx, text_window));
+    }
+
+    #[gpui::test]
+    fn files_ready_after_the_app_is_left_still_hand_off_until_it_comes_back(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        for comes_back in [false, true] {
+            let (window, platform_window, _) = drag_toward_native_view(
+                cx,
+                crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                    path.clone(),
+                    false,
+                )])),
+            );
+            let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+            ready.set(false);
+            platform_window.simulate_active_status_change(false);
+            assert!(platform_window.external_drag_files().is_empty());
+            assert!(still_dragging_inside(cx, window));
+            if comes_back {
+                platform_window.simulate_active_status_change(true);
+            }
+            ready.set(true);
+            window
+                .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+                .unwrap();
+            if comes_back {
+                assert!(
+                    platform_window.external_drag_files().is_empty(),
+                    "back in the active window the drag waits for the edge again"
+                );
+                assert!(still_dragging_inside(cx, window));
+            } else {
+                assert_eq!(
+                    platform_window.external_drag_files(),
+                    vec![(path.clone(), false)],
+                    "files checked after the switch still follow the pointer out"
+                );
+                assert!(!still_dragging_inside(cx, window));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_file_ready_after_the_button_was_released_in_another_app_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.set_primary_mouse_button_held(false);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "a released button starts no platform drag"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the drop happened in another app, so nothing is left dragging"
+        );
+    }
+
+    #[gpui::test]
+    fn a_handoff_the_platform_declines_after_the_app_is_left_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        platform_window.set_start_external_drag_result(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the window no longer sees the release, so a declined drag cannot wait for it"
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_another_window_leaves_this_windows_drag_alone(cx: &mut TestAppContext) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        for ready_when_left in [true, false] {
+            let (window, platform_window, resolved) = drag_toward_native_view(
+                cx,
+                crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                    path.clone(),
+                    false,
+                )])),
+            );
+            let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+            ready.set(ready_when_left);
+            let other = cx.add_window(|window, cx| DragOverNativeView {
+                native_view: new_native_view(window, cx),
+                payload: crate::ExternalDragPayload::Text("other".into()),
+                resolved: Rc::new(Cell::new(0)),
+                ready: Rc::new(Cell::new(true)),
+                ghost_occludes: Rc::new(Cell::new(false)),
+            });
+            let other_platform_window = cx.test_window(other.into());
+            other_platform_window.set_start_external_drag_result(true);
+            cx.run_until_parked();
+            let resolved_before = resolved.get();
+            other_platform_window.simulate_active_status_change(false);
+            assert!(other_platform_window.external_drag_files().is_empty());
+            assert_eq!(
+                resolved.get(),
+                resolved_before,
+                "only the window the drag started in asks for its files"
+            );
+            assert!(still_dragging_inside(cx, window));
+            ready.set(true);
+            platform_window.simulate_active_status_change(false);
+            assert_eq!(
+                platform_window.external_drag_files(),
+                vec![(path.clone(), false)],
+                "the drag's own window still hands it off"
+            );
+            assert!(!still_dragging_inside(cx, window));
+        }
+    }
+
+    #[gpui::test]
+    fn text_declined_as_the_app_is_left_is_not_asked_for_again(cx: &mut TestAppContext) {
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        let resolved_once = resolved.get();
+        assert_eq!(resolved_once, 1);
+        for position in [point(px(-10.), px(-10.)), point(px(-40.), px(-20.))] {
+            drag_to(cx, window, position);
+        }
+        assert_eq!(
+            resolved.get(),
+            resolved_once,
+            "a declined text drag is asked once per gesture"
+        );
+        assert!(platform_window.external_drag_texts().is_empty());
+    }
+
+    #[gpui::test]
+    fn coming_back_after_releasing_in_another_app_ends_the_drag_before_its_files_are_ready(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.set_primary_mouse_button_held(false);
+        platform_window.simulate_active_status_change(true);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the release happened elsewhere, so returning ends the drag at once"
+        );
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "files checked after the return start no platform drag"
+        );
+        assert!(!still_dragging_inside(cx, window));
+    }
+
+    #[gpui::test]
+    fn releasing_after_coming_back_before_the_files_are_ready_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.simulate_active_status_change(true);
+        assert!(
+            still_dragging_inside(cx, window),
+            "the button is still held, so the drag carries on in the window"
+        );
+        platform_window.set_primary_mouse_button_held(false);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "a release the window never saw starts no platform drag"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the button is up, so nothing is left dragging"
+        );
+    }
+
+    #[gpui::test]
+    fn text_declined_as_the_app_is_left_ends_the_drag_for_the_next_gesture(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(resolved.get(), 1);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "with nothing to hand the platform, the drag cannot outlive the window"
+        );
+        platform_window.simulate_active_status_change(true);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(70.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag(), "the next gesture starts its own drag");
+            })
+            .unwrap();
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            resolved.get(),
+            2,
+            "the next gesture asks for its text afresh"
+        );
+        assert_eq!(
+            platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert!(!still_dragging_inside(cx, window));
+    }
+
+    #[gpui::test]
+    fn a_window_reveals_only_its_own_native_views(cx: &mut TestAppContext) {
+        let first = open_window(cx);
+        let second = open_window(cx);
+        let platform_window = cx.test_window(second.into());
+        platform_window.set_reveals_native_views(true);
+        let foreign = first
+            .update(cx, |view, _, _| view.native_view.clone())
+            .unwrap();
+        let own = second
+            .update(cx, |view, _, _| view.native_view.clone())
+            .unwrap();
+        assert_eq!(foreign.id(), own.id());
+        second
+            .update(cx, |_, window, _| {
+                assert!(!window.reveal_native_view_immediately(&foreign));
+                assert!(window.reveal_native_view_immediately(&own));
+            })
+            .unwrap();
+        assert_eq!(platform_window.revealed_native_views(), vec![own.id()]);
     }
 }

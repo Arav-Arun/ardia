@@ -129,6 +129,10 @@
     const activationProto = activation && Object.getPrototypeOf(activation);
     const activationState = activationProto && Object.getOwnPropertyDescriptor(activationProto, "isActive");
     const isActive = activationState && activationState.get;
+    const stickyState = activationProto && Object.getOwnPropertyDescriptor(activationProto, "hasBeenActive");
+    const hasBeenActive = stickyState && stickyState.get;
+    const neverActivated = () =>
+      !!activation && !!isActive && !apply(isActive, activation, []) && !(hasBeenActive && apply(hasBeenActive, activation, []));
     const policy = document.featurePolicy;
     const allowsFeature = policy && policy.allowsFeature;
     installZoomLevels();
@@ -164,8 +168,8 @@
       }
       if (controller !== undefined) installZoomLevels();
       if (controller !== undefined && !isController(controller)) return badController();
-      if (activation && isActive && !apply(isActive, activation, []))
-        return Promise.reject(new DOMException("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
+      if (neverActivated())
+        return Promise.reject(new DOMException("getDisplayMedia() requires a user gesture.", "InvalidStateError"));
       if (controller !== undefined && usedControllers.has(controller))
         return Promise.reject(new DOMException("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
       if (controller !== undefined) usedControllers.add(controller);
@@ -1700,6 +1704,8 @@
     const MAX_SITE_PEEK_URL = 8192;
     const namespace = getter(Element.prototype, "namespaceURI");
     const timeStamp = getter(Event.prototype, "timeStamp");
+    const clickCountGet = window.UIEvent && Object.getOwnPropertyDescriptor(UIEvent.prototype, "detail")?.get;
+    const clickCount = (e) => (clickCountGet ? apply(clickCountGet, e, []) : 0);
     const persisted = getter(PageTransitionEvent.prototype, "persisted");
     const pageOrigin = location.origin;
     const pageHost = location.hostname;
@@ -1712,11 +1718,12 @@
     const selectionOf = Document.prototype.getSelection;
     const collapsed = getter(Selection.prototype, "isCollapsed");
     const now = () => apply(dateNow, Date, []);
+    const svgHref = (el) => apply(getAttribute, el, ["href"]) ?? apply(getAttributeNS, el, ["http://www.w3.org/1999/xlink", "href"]);
     const linkUrl = (el) => {
       const name = localName(el);
       if (name !== "a" && name !== "area") return null;
       if (namespace(el) === SVG) {
-        const raw = apply(getAttribute, el, ["href"]) ?? apply(getAttributeNS, el, ["http://www.w3.org/1999/xlink", "href"]);
+        const raw = svgHref(el);
         return raw === null ? "" : urlHref(new URLCtor(raw, baseURI(el)));
       }
       if (!apply(hasAttribute, el, ["href"])) return "";
@@ -1745,6 +1752,25 @@
       }
       return false;
     };
+    let linkFocused = false;
+    const reportLinkFocus = guard((event) => {
+      if (!event.isTrusted) return;
+      let focused = false;
+      if (event.type === "focusin") {
+        const target = apply(composedPath, event, [])[0];
+        if (target && nodeType(target) === 1 && (localName(target) === "a" || localName(target) === "area")) {
+          const hasHref = namespace(target) === SVG ? svgHref(target) !== null : apply(hasAttribute, target, ["href"]);
+          focused = hasHref && !(namespace(target) === XHTML && isContentEditable(target))
+            && !apply(test, /^(textbox|searchbox)$/i, [apply(getAttribute, target, ["role"])]);
+        }
+      }
+      if (linkFocused === focused) return;
+      linkFocused = focused;
+      send("linkFocus", focused);
+    });
+    addEventListener("focusin", reportLinkFocus, true);
+    addEventListener("focusout", reportLinkFocus, true);
+    addEventListener("pagehide", reportLinkFocus, true);
     const peekable = (hit) =>
       !!hit && !!hit.url && !apply(hasAttribute, hit.link, ["download"]) && apply(test, /^https?:/i, [hit.url]) && !inEditable(hit.path);
     const keys = (e) => ({ alt: altKey(e), shift: shiftKey(e), meta: metaKey(e), ctrl: ctrlKey(e) });
@@ -1879,9 +1905,9 @@
     const eventPhaseOf = getter(Event.prototype, "eventPhase");
     const weakHas = WeakSet.prototype.has;
     const weakAdd = WeakSet.prototype.add;
-    const noteOpening = (url, blankWindow) => {
+    const noteOpening = (url, blankWindow, mouse) => {
       openingsNoted++;
-      send("newTabLink", blankWindow ? { url, blankWindow: true } : { url });
+      send("newTabLink", blankWindow ? { url, blankWindow: true } : mouse ? { url, mouse: true } : { url });
     };
     const leftEmpty = (opened) => {
       if (!opened) return false;
@@ -1914,7 +1940,10 @@
       const cancelled = defaultPrevented(e);
       if (cancelled && !(leftEmpty(click.openedWindow) && openingsNoted === click.notedBefore)) return;
       const url = linkUrl(link);
-      if (url && apply(test, /^https?:/i, [url])) noteOpening(url, cancelled);
+      if (url && apply(test, /^https?:/i, [url])) {
+        const mouse = !cancelled && clickCount(e) > 0 && matches(/^_blank$/i, targetOf(link));
+        noteOpening(url, cancelled, mouse);
+      }
     };
     addEventListener(
       "click",
@@ -2576,7 +2605,19 @@
       if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
     for (const ms of [300, 1000, 3000]) after(() => whenIdle(scheduleTheme), ms);
   };
-  onReady(startTheme);
+  const THEME_FIRST_PAINT_WAIT_MS = 100;
+  const startThemeAfterFirstPaint = () => {
+    if (document.hidden) return startTheme();
+    let started = false;
+    const startOnce = () => {
+      if (started) return;
+      started = true;
+      startTheme();
+    };
+    nextFrame(() => after(startOnce, 0));
+    after(startOnce, THEME_FIRST_PAINT_WAIT_MS);
+  };
+  onReady(startThemeAfterFirstPaint);
   const resetScrollBandCaches = () => {
     nonBandScrollers = new WeakMap();
     bandScrollers = new WeakSet();

@@ -12,6 +12,8 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 
+const TILE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+
 struct TileTexture {
     size: u32,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -56,14 +58,31 @@ impl TileCache {
             .map(|texture| &*texture.texture)
     }
 
+    pub(crate) fn texture_with_size(
+        &self,
+        layer: LayerKey,
+        tile: TileCoord,
+    ) -> Option<(
+        &ProtocolObject<dyn MTLTexture>,
+        gpui::Size<gpui::DevicePixels>,
+    )> {
+        self.core.texture(layer, tile).map(|texture| {
+            let side = gpui::DevicePixels(texture.size as i32);
+            (&*texture.texture, gpui::size(side, side))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn holds(&self, layer: LayerKey, tile: TileCoord) -> bool {
         self.core.holds(layer, tile)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.core.is_empty()
+    }
+
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     pub(crate) fn format(&self) -> Option<MTLPixelFormat> {
@@ -82,9 +101,14 @@ impl TileCache {
         self.failed.swap(false, Ordering::AcqRel)
     }
 
+    #[inline(always)]
     pub(crate) fn note_composited(&mut self, scene: &Scene) {
-        self.composited.clear();
-        if scene.layers.frames.is_empty() {
+        if !self.composited.is_empty() {
+            self.composited.clear();
+        }
+        if scene.layers.frames.is_empty()
+            || !scene.layers.frames.iter().any(|frame| frame.tile_size > 0)
+        {
             return;
         }
         self.composited
@@ -127,6 +151,10 @@ impl TileCache {
         })
     }
 
+    pub(crate) fn begin_composition(&mut self) {
+        self.core.begin_composition();
+    }
+
     pub(crate) fn begin_frame(
         &mut self,
         layers: &SceneLayers,
@@ -145,6 +173,17 @@ impl TileCache {
         self.composited.clear();
     }
 
+    pub(crate) fn release_textures(&mut self) -> Self {
+        Self {
+            core: std::mem::take(&mut self.core),
+            composited: std::mem::take(&mut self.composited),
+            failed: self.failed.clone(),
+            format: self.format,
+            #[cfg(test)]
+            rasterized: 0,
+        }
+    }
+
     pub(crate) fn prepare(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -152,6 +191,7 @@ impl TileCache {
         layers: &SceneLayers,
         planned: &[(usize, TileCoord)],
     ) {
+        self.core.evict_to_budget(TILE_BUDGET_BYTES);
         let Ok(()) = self.core.prepare(layers, planned, |size| {
             Ok::<_, std::convert::Infallible>(create_tile_texture(device, format, size))
         });

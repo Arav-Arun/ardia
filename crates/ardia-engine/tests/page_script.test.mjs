@@ -9,7 +9,7 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 const defaultScriptPath = new NativeURL("../src/page_script.js", import.meta.url);
 
-function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultScriptPath, top = true, idle = false, viewport = { width: 1280, height: 800 }, overrides = {} } = {}) {
+function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultScriptPath, top = true, idle = false, hidden = false, viewport = { width: 1280, height: 800 }, overrides = {} } = {}) {
   const source = readFileSync(scriptPath, "utf8");
   const messages = [];
   const frames = [];
@@ -110,13 +110,17 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     constructor(type, init = {}) {
       super(type, init);
       this._sourceCapabilities = init.sourceCapabilities ?? null;
+      this._detail = init.detail ?? 0;
+    }
+    get detail() {
+      return this._detail;
     }
     get sourceCapabilities() {
       return this._sourceCapabilities;
     }
   }
 
-  class MouseEvent extends Event {
+  class MouseEvent extends UIEvent {
     constructor(type, init = {}) {
       super(type, init);
       this._clientX = init.clientX ?? 20;
@@ -439,6 +443,7 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
   }
 
   const document = new Document();
+  document.hidden = hidden;
   const navigator = new Navigator();
   const sandbox = {
     location: {
@@ -548,6 +553,18 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
   };
   const listenerTypes = (target) => (listeners.get(target) ?? []).map((entry) => entry.type);
 
+  const runDueTimers = (dueMs) => {
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.ms > dueMs) continue;
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+  const paintFirstFrame = () => {
+    runFrames();
+    runDueTimers(0);
+  };
+
   const flushTimers = () => {
     while (timers.size > 0) {
       const batch = [...timers.entries()];
@@ -572,6 +589,8 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     receive,
     flushTimers,
     runFrames,
+    runDueTimers,
+    paintFirstFrame,
     runIdle,
     idles,
     frames,
@@ -610,6 +629,38 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     DataTransfer,
   };
 }
+
+test("link focus reports only a trusted, non-editable keyboard target and clears on blur or navigation", () => {
+  const env = loadPageScript();
+  const { Event, HTMLElement, HTMLAnchorElement } = env.sandbox;
+  const focus = (target, type = "focusin", isTrusted = true) =>
+    env.sandbox.dispatchEvent(new Event(type, { target, isTrusted, path: [target, env.document, env.sandbox] }));
+  const link = env.createHtmlLink({ href: "/next" });
+  const reports = () => env.messages.filter((m) => m.kind === "linkFocus").map((m) => m.data);
+  focus(link, "focusin", false);
+  focus(env.createHtmlLink());
+  focus(new HTMLElement({ localName: "input" }));
+  focus(new HTMLElement({ localName: "textarea" }));
+  focus(new HTMLAnchorElement({ attrs: { href: "/edit" }, isContentEditable: true }));
+  focus(new HTMLAnchorElement({ attrs: { href: "/edit", role: "textbox" } }));
+  assert.deepEqual(reports(), []);
+  focus(link);
+  focus(link, "focusout", false);
+  assert.deepEqual(reports(), [true]);
+  focus(link, "focusout");
+  focus(link);
+  focus(link, "pagehide");
+  assert.deepEqual(reports(), [true, false, true, false]);
+});
+
+test("an SVG link with only xlink:href reports keyboard focus and blur", () => {
+  const env = loadPageScript();
+  const target = env.createSvgLink({ xlinkHref: "/next" });
+  for (const type of ["focusin", "focusout"]) {
+    env.sandbox.dispatchEvent(new env.sandbox.Event(type, { target, path: [target, env.document, env.sandbox] }));
+  }
+  assert.deepEqual(env.messages.filter((m) => m.kind === "linkFocus").map((m) => m.data), [true, false]);
+});
 
 test("SVG link href and xlink:href resist a page overriding URL.prototype.href", () => {
   const env = loadPageScript();
@@ -1298,8 +1349,11 @@ test("a subframe runs none of the top frame's theme, scroll, selection or pinch 
   assert.deepEqual(env.messages.filter((m) => TOP_FRAME_ONLY_MESSAGES.includes(m.kind)), []);
 });
 
-test("the top frame reports its theme at once and watches the page for changes", () => {
+test("the top frame reports its theme right after its first paint and watches the page for changes", () => {
   const env = loadPageScript({ idle: true });
+  assert.deepEqual(env.messages.filter((m) => m.kind === "theme"), [], "nothing reads the theme before the first paint");
+  assert.equal(env.layoutReads(), 0);
+  env.paintFirstFrame();
   assert.deepEqual(
     env.messages.filter((m) => m.kind === "theme").map((m) => m.data),
     [{ color: "#FFFFFF", source: "background" }],
@@ -1310,8 +1364,29 @@ test("the top frame reports its theme at once and watches the page for changes",
   assert.ok(env.listenerTypes(env.document).includes("selectionchange"));
 });
 
+test("a hidden top frame reports its theme at once since it paints nothing to wait for", () => {
+  const env = loadPageScript({ idle: true, hidden: true });
+  assert.deepEqual(
+    env.messages.filter((m) => m.kind === "theme").map((m) => m.data),
+    [{ color: "#FFFFFF", source: "background" }],
+  );
+});
+
+test("a top frame that never gets a frame still reports its theme once the first paint wait runs out", () => {
+  const env = loadPageScript({ idle: true });
+  env.runDueTimers(100);
+  env.runFrames();
+  env.runDueTimers(0);
+  assert.deepEqual(
+    env.messages.filter((m) => m.kind === "theme").map((m) => m.data),
+    [{ color: "#FFFFFF", source: "background" }],
+    "the frame and the wait start the theme once between them",
+  );
+});
+
 test("the top frame's later theme checks wait for an idle moment before reading layout", () => {
   const env = loadPageScript({ idle: true });
+  env.paintFirstFrame();
   const readsAtStart = env.layoutReads();
   env.runFrames();
   assert.deepEqual(env.pendingDelays().filter((ms) => ms >= 300).sort((a, b) => a - b), [300, 1000, 3000]);
@@ -1339,6 +1414,7 @@ test("without requestIdleCallback the top frame's later theme checks still run",
 test("a page whose background changes after load gets its new tint from the idle check, idle or timed out", () => {
   for (const timedOut of [false, true]) {
     const env = loadPageScript({ idle: true });
+    env.paintFirstFrame();
     env.runFrames();
     env.setPageColor("rgb(20, 30, 40)");
     env.flushTimers();
@@ -1356,14 +1432,14 @@ test("a page whose background changes after load gets its new tint from the idle
   }
 });
 
-function scrollingPage() {
+function scrollingPage(scriptPath) {
   let now = 1000;
   let y = 0;
   let nextTimer = 0;
   const timers = new Map();
   const frames = [];
   const reads = { style: 0, hits: 0, xs: [] };
-  const env = loadPageScript({ overrides: {
+  const env = loadPageScript({ scriptPath, overrides: {
     performance: { now: () => now, timeOrigin: 0 },
     setTimeout: (fn, ms = 0) => {
       timers.set(++nextTimer, { fn, due: now + ms });
@@ -1401,9 +1477,9 @@ function scrollingPage() {
       }
     }
   };
-  const gesture = (frameCount, step, target = env.document) => {
+  const gesture = (frameCount, step, target = env.document, isTrusted = true) => {
     for (let i = 0; i < frameCount; i++) {
-      env.sandbox.dispatchEvent(new env.sandbox.WheelEvent("wheel", { deltaY: step }));
+      env.sandbox.dispatchEvent(new env.sandbox.WheelEvent("wheel", { deltaY: step, isTrusted }));
       if (target === env.document) y += step;
       now += 8;
       env.sandbox.dispatchEvent(new env.sandbox.Event("scroll", { target }));
@@ -2543,4 +2619,113 @@ test("a pane cached as small is measured again on the next wheel gesture after i
   const framesBefore = page.framesAsked;
   page.gesture(3, 20, pane);
   assert.ok(page.framesAsked > framesBefore, "a new wheel gesture measures the grown pane again instead of dropping its scrolls for 5 s");
+});
+
+const linuxScriptPath = new NativeURL("../../../packages/ardiacore/ios/page_script.js", import.meta.url);
+
+test("Linux ignores synthetic wheel input before a programmatic scroll", () => {
+  const page = scrollingPage(linuxScriptPath);
+  page.gesture(3, 40, page.env.document, false);
+  assert.deepEqual(page.scrollStates(), []);
+  page.gesture(3, 40);
+  assert.deepEqual(page.scrollStates(), ["down"]);
+});
+
+test("the Linux page script keeps password-eye listeners lazy, defers theme checkpoints to idle, and skips layout for non-login inputs", () => {
+  const env = loadPageScript({ scriptPath: linuxScriptPath, idle: true });
+  const eye = vm.runInContext(EYE_PAGE, env.context);
+  let closestCalls = 0;
+  const checkbox = vm.runInContext("new HTMLInputElement()", env.context);
+  checkbox.type = "checkbox";
+  checkbox.closest = () => {
+    closestCalls += 1;
+    return null;
+  };
+  let rectCalls = 0;
+  checkbox.getBoundingClientRect = () => {
+    rectCalls += 1;
+    return { left: 0, top: 0, right: 20, bottom: 20, width: 20, height: 20 };
+  };
+  env.document.activeElement = checkbox;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: checkbox }));
+  env.document.dispatchEvent(new env.sandbox.Event("click", { target: checkbox }));
+  const delaysBeforeFocusOut = env.pendingDelays().length;
+  env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: checkbox }));
+  assert.equal(closestCalls, 0, "ordinary clicks do not walk closest() before a password field is active");
+  assert.equal(env.pendingDelays().length, delaysBeforeFocusOut, "focusout on a non-password input schedules no eye timer");
+
+  env.flushTimers();
+  assert.ok(env.idles.length >= 3, "the 300/1000/3000 ms theme checkpoints wait for requestIdleCallback");
+
+  const password = vm.runInContext("new HTMLInputElement()", env.context);
+  password.type = "password";
+  env.document.activeElement = password;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: password }));
+  typeIntoFocused(env, password, "secret");
+  assert.equal(eye.host.style.display, "block");
+  eye.button.handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(password.type, "text");
+  env.document.activeElement = null;
+  env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: password }));
+  env.flushTimers();
+  assert.equal(password.type, "password");
+
+  env.receive("fieldProvider", JSON.stringify({ login: true, generation: 1 }));
+  env.document.activeElement = checkbox;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: checkbox }));
+  assert.equal(rectCalls, 0, "loginFieldKind classifies checkboxes before reading layout");
+  let emailRectCalls = 0;
+  const email = vm.runInContext("new HTMLInputElement()", env.context);
+  email.type = "email";
+  email.getBoundingClientRect = () => {
+    emailRectCalls += 1;
+    return { left: 0, top: 0, right: 200, bottom: 32, width: 200, height: 32 };
+  };
+  env.document.activeElement = email;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: email }));
+  assert.ok(emailRectCalls > 0, "loginFieldKind still runs and measures eligible login inputs");
+});
+
+const displayMediaPage = ({ active, everActive }) => {
+  const state = { active, everActive };
+  class UserActivation {
+    get isActive() {
+      return state.active;
+    }
+    get hasBeenActive() {
+      return state.everActive;
+    }
+  }
+  class MediaDevices {
+    getDisplayMedia() {
+      return Promise.reject(new Error("the native picker must not open"));
+    }
+    getUserMedia() {
+      return Promise.resolve({ native: true });
+    }
+  }
+  const mediaDevices = new MediaDevices();
+  const env = loadPageScript({ overrides: { navigator: { userActivation: new UserActivation(), mediaDevices } } });
+  const asks = () => env.messages.filter((m) => m.kind === "displayMedia").map((m) => m.data);
+  return { env, mediaDevices, asks };
+};
+
+test("a page clicked before still reaches Ardia's picker after its click's activation lapsed", async () => {
+  const { env, mediaDevices, asks } = displayMediaPage({ active: false, everActive: true });
+  const share = mediaDevices.getDisplayMedia({ video: true });
+  assert.equal(asks().length, 1, "the request goes to the engine, which checks the gesture in this or a related window");
+  env.receive("displayMedia", JSON.stringify({ id: asks()[0].id, sourceId: null, audio: false }));
+  await assert.rejects(share, (error) => error.name === "NotAllowedError");
+});
+
+test("a page nobody clicked still can't ask for the screen at load", async () => {
+  const { mediaDevices, asks } = displayMediaPage({ active: false, everActive: false });
+  await assert.rejects(mediaDevices.getDisplayMedia({ video: true }), (error) => error.name === "InvalidStateError");
+  assert.equal(asks().length, 0);
+});
+
+test("a click's live activation still asks for the screen", () => {
+  const { mediaDevices, asks } = displayMediaPage({ active: true, everActive: true });
+  mediaDevices.getDisplayMedia({ video: true });
+  assert.equal(asks().length, 1);
 });

@@ -410,6 +410,7 @@ pub(super) fn window_state(native_window: *mut AnyObject) -> Option<Rc<Mutex<Mac
 
 extern "C" fn window_did_change_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(window_state) = unsafe { window_state_if_set(this) } {
+        window_state.lock().invalidate_geometry_cache();
         sync_fullscreen_backdrop(&window_state);
     }
 }
@@ -426,6 +427,7 @@ extern "C" fn window_will_close(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         lock.stop_deferred_presents();
         lock.close_callback.take()
     };
+    super::native_views::cancel_pending(&window_state);
     if let Some(callback) = close_callback {
         callback();
     }

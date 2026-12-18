@@ -32,7 +32,6 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
 
   public static let liftResistance: CGFloat = 0.12
   public static let liftFade: CGFloat = 120
-  public static let tapSlop: CGFloat = 10
   public static let headerGap: CGFloat = 8
 
   public let width: CGFloat
@@ -137,12 +136,6 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
     return min(max(Int((scroll - travel).rounded(.toNearestOrAwayFromZero)), 0), count - 1)
   }
 
-  public func settleVelocity(scroll: CGFloat, target: CGFloat, velocityX: CGFloat) -> CGFloat {
-    let distance = target - scroll
-    guard abs(distance) > 0.001 else { return 0 }
-    return min(max(-velocityX / spacing / distance, -30), 30)
-  }
-
   public static func shouldClose(translation: CGFloat, velocity: CGFloat, cardHeight: CGFloat) -> Bool {
     guard translation < 0 else { return false }
     if velocity < -500 { return true }
@@ -168,7 +161,7 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
   }
 
   public static func openingScroll(index: Int, count: Int) -> CGFloat {
-    index < count - 1 ? CGFloat(index) : CGFloat(max(0, min(index - 1, count - 1)))
+    CGFloat(min(max(index, 0), max(count - 1, 0)))
   }
 
   public static func scrollAfterChange(was: [String], next: [String], scroll: CGFloat) -> CGFloat {
@@ -188,17 +181,11 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
     return onlyTail ? min(position, initialScroll(count: next.count)) : position
   }
 
-  public static func isTap(dx: CGFloat, dy: CGFloat) -> Bool {
-    hypot(dx, dy) < tapSlop
-  }
-
   public func cardIndex(at point: CGPoint, count: Int, scroll: CGFloat, mountedAround: Int? = nil) -> Int? {
-    guard count > 0 else { return nil }
-    for index in stride(from: count - 1, through: 0, by: -1) {
-      if let around = mountedAround, abs(index - around) > Paging.mountReach { continue }
-      if cardFrame(CGFloat(index) - scroll).contains(point) { return index }
+    let center = mountedAround.map { CGFloat($0) } ?? scroll
+    return mountedRange(scroll: center, count: count).last { index in
+      cardFrame(CGFloat(index) - scroll).contains(point)
     }
-    return nil
   }
 
   public func mountedRange(scroll: CGFloat, count: Int) -> Range<Int> {

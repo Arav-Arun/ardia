@@ -16,10 +16,51 @@ pub(super) enum BeforeWaiting {
     YieldFor(Duration),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkCommit {
+    None,
+    Schedule,
+    CancelMotion,
+}
+
 impl CommitRequest {
-    #[cfg(test)]
+    pub(super) fn after_link_frame(
+        &mut self,
+        missed: bool,
+        pending_motion: bool,
+        idle: bool,
+    ) -> LinkCommit {
+        let schedule = if missed {
+            self.request()
+        } else if pending_motion {
+            if idle && !self.requested() && !self.is_pending() {
+                return LinkCommit::CancelMotion;
+            }
+            self.display()
+        } else {
+            false
+        };
+        if schedule {
+            LinkCommit::Schedule
+        } else {
+            LinkCommit::None
+        }
+    }
+
     pub(super) fn requested(&self) -> bool {
         self.require_presentation
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub(super) fn hand_off_to_next_frame(&mut self) -> bool {
+        let requested = self.take();
+        if requested {
+            self.require_next_frame();
+        }
+        requested
     }
 
     pub(super) fn require_next_frame(&mut self) {
@@ -87,6 +128,42 @@ mod tests {
     const YIELD: Duration = Duration::from_millis(7);
 
     #[test]
+    fn an_empty_link_tick_does_not_rearm_a_consumed_material_request() {
+        let mut commit = CommitRequest::default();
+        assert_eq!(
+            commit.after_link_frame(false, true, false),
+            LinkCommit::Schedule
+        );
+        assert!(!commit.take());
+        assert_eq!(
+            commit.after_link_frame(false, true, true),
+            LinkCommit::CancelMotion
+        );
+        assert_eq!(
+            commit.before_waiting(false, Instant::now()),
+            BeforeWaiting::Idle
+        );
+        assert!(!commit.is_pending());
+    }
+
+    #[test]
+    fn a_missed_drawable_or_a_new_request_keeps_the_material_handoff() {
+        let mut commit = CommitRequest::default();
+        assert_eq!(
+            commit.after_link_frame(true, true, true),
+            LinkCommit::Schedule
+        );
+        assert!(commit.take());
+        assert!(commit.request());
+        assert_eq!(commit.after_link_frame(false, true, true), LinkCommit::None);
+        assert_eq!(
+            commit.before_waiting(false, Instant::now()),
+            BeforeWaiting::Commit
+        );
+        assert!(commit.take());
+    }
+
+    #[test]
     fn an_unpark_without_a_drawable_waits_for_a_native_frame_without_forcing_a_commit() {
         let mut commit = CommitRequest::default();
         commit.require_next_frame();
@@ -117,6 +194,17 @@ mod tests {
         assert!(!commit.request());
         assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Commit);
         assert!(commit.take());
+    }
+
+    #[test]
+    fn an_unparked_window_presents_its_required_frame_before_this_turn_waits() {
+        let mut commit = CommitRequest::default();
+        let now = Instant::now();
+        assert!(commit.request());
+        assert!(!commit.request());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Commit);
+        assert!(commit.take());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Idle);
     }
 
     #[test]
@@ -207,5 +295,25 @@ mod tests {
         assert_eq!(commit.before_waiting(true, now), BeforeWaiting::Idle);
         assert!(commit.request());
         assert!(commit.observer_failed());
+    }
+
+    #[test]
+    fn hand_off_to_next_frame_clears_pending_and_preserves_required_presentation() {
+        let now = Instant::now();
+        let mut commit = CommitRequest::default();
+        assert!(commit.display());
+        assert!(commit.is_pending());
+        assert!(!commit.hand_off_to_next_frame());
+        assert!(!commit.is_pending());
+        assert!(!commit.requested());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Idle);
+
+        assert!(commit.request());
+        assert!(commit.is_pending());
+        assert!(commit.hand_off_to_next_frame());
+        assert!(!commit.is_pending());
+        assert!(commit.requested());
+        assert_eq!(commit.before_waiting(false, now), BeforeWaiting::Idle);
+        assert!(commit.take());
     }
 }

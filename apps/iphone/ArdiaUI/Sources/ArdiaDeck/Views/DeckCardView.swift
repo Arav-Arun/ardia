@@ -52,6 +52,7 @@ struct DeckCardView: View {
           onCopy: { actions.copy(tab) },
           onPin: { actions.pin(tab) },
           onMove: { space in actions.move(tab, space) },
+          onGroup: { command in actions.group(tab, command) },
           onClose: { actions.close(tab) }
         )
       }
@@ -62,7 +63,7 @@ struct DeckCardView: View {
     .zIndex(placement.zIndex)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(tab.isPrivate ? DeckCopy.incognitoTab : tab.displayTitle)
-    .accessibilityValue(tab.host)
+    .accessibilityValue(tab.groupName.map { tab.host.isEmpty ? $0 : tab.host + ", " + $0 } ?? tab.host)
     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     .accessibilityAction { actions.open(tab, placement.frame) }
     .accessibilityAction(named: "Close Tab") { actions.close(tab) }
@@ -98,11 +99,20 @@ struct DeckCardContent: View, Equatable {
           ReceivedBadge(device: device)
         }
       }
+      .overlay(alignment: .bottomLeading) {
+        if let name = tab.groupName {
+          DeckGroupBadge(name: name)
+        }
+      }
+      .background {
+        DeckCardShadow(corner: corner)
+          .allowsHitTesting(false)
+          .accessibilityHidden(true)
+      }
       .modifier(DeckMorph(id: tab.id, namespace: morph))
       .contentShape(.dragPreview, shape)
       .modifier(DeckLinkDrag(tab: tab, actions: actions))
       .pressEffect(.filled, isPressed: isPressed)
-      .shadow(color: .black.opacity(0.16), radius: 18, x: -2, y: 4)
   }
 }
 
@@ -156,7 +166,25 @@ final class DeckCardActions {
   var copy: (DeckTab) -> Void = { _ in }
   var pin: (DeckTab) -> Void = { _ in }
   var move: (DeckTab, DeckSpace) -> Void = { _, _ in }
+  var group: (DeckTab, DeckGroupCommand) -> Void = { _, _ in }
   var beginDrag: (DeckTab) -> Void = { _ in }
+}
+
+struct DeckGroupBadge: View {
+  let name: String
+
+  var body: some View {
+    Label(name, systemImage: "rectangle.stack")
+      .font(.caption2.weight(.semibold))
+      .labelStyle(.titleAndIcon)
+      .lineLimit(1)
+      .padding(.horizontal, Spacing.tight)
+      .padding(.vertical, Spacing.hairline)
+      .foregroundStyle(.primary)
+      .background(.regularMaterial, in: .capsule)
+      .padding(10)
+      .accessibilityHidden(true)
+  }
 }
 
 struct ReceivedBadge: View {
@@ -169,8 +197,8 @@ struct ReceivedBadge: View {
     Label("From Your Mac", systemImage: "laptopcomputer")
       .font(.caption2.weight(.semibold))
       .labelStyle(.titleAndIcon)
-      .padding(.horizontal, 8)
-      .padding(.vertical, 4)
+      .padding(.horizontal, Spacing.tight)
+      .padding(.vertical, Spacing.hairline)
       .foregroundStyle(RGBA(SpaceInk.accent(for: app.spaceLook, dark: scheme == .dark).onFill).color)
       .background(RGBA(SpaceInk.accent(for: app.spaceLook, dark: scheme == .dark).fill).color, in: .capsule)
       .padding(10)

@@ -24,8 +24,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.remember
 import com.ardia.design.LocalArdiaDarkTheme
 import com.ardia.design.LocalProfileLook
+import com.ardia.design.LocalReduceMotion
 import com.ardia.design.LookRgb
 import com.ardia.design.ProfileLook
+import com.ardia.design.SystemAccessibility
 import com.ardia.mobile.SettingKey
 import com.ardia.mobile.SettingValue
 import com.ardia.mobile.StoredTheme
@@ -287,6 +289,18 @@ private fun legible(color: LookRgb, behind: LookRgb, toward: LookRgb): LookRgb {
 
 private fun Color.lookRgb() = LookRgb(red.toDouble(), green.toDouble(), blue.toDouble())
 
+fun inverseActionOn(action: Color, inverseSurface: Color): Color {
+    val behind = inverseSurface.lookRgb()
+    val toward = readableOn(behind)
+    val shown = legible(action.lookRgb(), behind, toward).snapped
+    return (if (shown.contrast(behind) >= TEXT_CONTRAST) shown else toward).color
+}
+
+fun ColorScheme.withLegibleInverse(): ColorScheme = copy(
+    inversePrimary = inverseActionOn(inversePrimary, inverseSurface),
+    inverseOnSurface = inverseActionOn(inverseOnSurface, inverseSurface),
+)
+
 fun accentOf(own: StoredTheme?, look: ProfileLook, dark: Boolean): String = (if (dark) own?.darkAccent else null) ?: own?.accent ?: look.swatchColor.lookRgb().hexString
 
 private fun readableOn(fill: LookRgb): LookRgb = if (fill.contrast(LookRgb.white) >= fill.contrast(LookRgb.black)) LookRgb.white else LookRgb.black
@@ -369,17 +383,19 @@ val LocalSyncedLook = staticCompositionLocalOf<SyncedLook?> { null }
 @Composable
 fun ArdiaRustTheme(choice: ThemeChoice, synced: SyncedLook? = null, incognito: Boolean = false, pageTone: Int? = null, content: @Composable () -> Unit) {
     val context = LocalContext.current
+    val reduceMotion = LocalReduceMotion.current || remember(context) { SystemAccessibility.reduceMotion(context) }
     val system = isSystemInDarkTheme()
     val applied = remember(choice, synced, system) { choice.appliedDark(synced, system) }
     val own = remember(choice, synced, applied) { choice.themeAt(applied, synced) }
     val dark = incognito || applied
     val look = remember(choice, own, synced) { lookOf(choice, own, synced) }
     val base = if (choice.material) schemeFor(context, choice, dark) else classicScheme(accentOf(own, look, dark), look, dark)
-    val scheme = if (incognito) base.incognito() else base
+    val scheme = (if (incognito) base.incognito() else base).withLegibleInverse()
     val bar = barLookOf(choice, own, look, dark, incognito, pageTone)
     CompositionLocalProvider(
         LocalAppDark provides dark,
         LocalArdiaDarkTheme provides dark,
+        LocalReduceMotion provides reduceMotion,
         LocalProfileLook provides look,
         LocalMaterialDesign provides choice.material,
         LocalBarLook provides bar,

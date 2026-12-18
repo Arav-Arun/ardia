@@ -91,6 +91,13 @@ struct DeckGeometryTests {
     #expect(DeckGeometry.initialScroll(count: 60) == 58)
   }
 
+  @Test func `opening from a page centers that page's card, even the last one, like Expo`() {
+    #expect(DeckGeometry.openingScroll(index: 2, count: 3) == 2)
+    #expect(DeckGeometry.openingScroll(index: 0, count: 3) == 0)
+    #expect(DeckGeometry.openingScroll(index: 0, count: 1) == 0)
+    #expect(DeckGeometry.openingScroll(index: 5, count: 3) == 2)
+  }
+
   @Test func `closing keeps focus on the same tab and clamps trailing removals`() {
     let was = ["a", "b", "c", "d", "e"]
     #expect(DeckGeometry.scrollAfterChange(was: was, next: ["a", "c", "d", "e"], scroll: 3) == 2)
@@ -104,6 +111,21 @@ struct DeckGeometryTests {
     #expect(g.mountedRange(scroll: 30, count: 60) == 21..<40)
     #expect(g.mountedRange(scroll: 0, count: 3) == 0..<3)
     #expect(g.mountedRange(scroll: 0, count: 0).isEmpty)
+  }
+
+  @Test func `a large deck only hits the foremost mounted card`() {
+    let g = DeckGeometry(screen: CGSize(width: 402, height: 874), safeTop: 62)
+    let count = 1_000
+    let scroll = CGFloat(430.25)
+    let range = g.mountedRange(scroll: scroll, count: count)
+    for x in stride(from: 0, through: 402, by: 8) {
+      let point = CGPoint(x: CGFloat(x), y: g.cardCenterY)
+      let expected = range.last { g.cardFrame(CGFloat($0) - scroll).contains(point) }
+      #expect(g.cardIndex(at: point, count: count, scroll: scroll) == expected)
+    }
+    let offstage = CGPoint(x: g.cardFrame(12).midX, y: g.cardCenterY)
+    #expect(g.cardIndex(at: offstage, count: count, scroll: scroll) == nil)
+    #expect(g.cardIndex(at: .zero, count: 0, scroll: 0) == nil)
   }
 
   @Test func `hit testing finds the top card under a point`() {
@@ -122,6 +144,8 @@ struct DeckGeometryTests {
     let header = g.header(0, isLast: false)
     let y = g.cardFrame(0).minY - DeckGeometry.headerGap - DeckHeaderLayout.height / 2
     #expect(g.closeHit(0, isLast: false, at: CGPoint(x: header.closeCenterX, y: y)))
+    #expect(g.closeIndex(at: CGPoint(x: header.closeCenterX, y: y), count: 1_000, scroll: 452) == 452)
+    #expect(g.closeIndex(at: CGPoint(x: header.closeCenterX, y: y), count: 0, scroll: 0) == nil)
     #expect(!g.closeHit(-1, isLast: false, at: CGPoint(x: header.closeCenterX, y: y)))
   }
 }

@@ -30,7 +30,7 @@ struct TileLabel: View {
   var body: some View {
     if typeSize.isAccessibilitySize {
       VStack(alignment: .leading, spacing: Spacing.tight) {
-        SettingsIconTile(systemImage: systemImage, tint: tint)
+        SettingsIconTile(systemImage: systemImage, tint: tint, tonal: true)
         Text(title)
       }
       .accessibilityElement(children: .combine)
@@ -38,7 +38,7 @@ struct TileLabel: View {
       Label {
         Text(title)
       } icon: {
-        SettingsIconTile(systemImage: systemImage, tint: tint)
+        SettingsIconTile(systemImage: systemImage, tint: tint, tonal: true)
       }
     }
   }
@@ -57,12 +57,6 @@ struct DescriptionLabel: View {
           .foregroundStyle(.secondary)
       }
     }
-  }
-}
-
-struct WarningInk: ShapeStyle {
-  func resolve(in environment: EnvironmentValues) -> Color {
-    environment.colorScheme == .dark ? Color(red: 1, green: 0.62, blue: 0.04) : Color(red: 0.72, green: 0.35, blue: 0)
   }
 }
 
@@ -85,7 +79,7 @@ struct SettingsHeroView<Accessory: View>: View {
           if let subtitle {
             Text(subtitle.text)
               .font(.subheadline)
-              .foregroundStyle(subtitle.isWarning ? AnyShapeStyle(WarningInk()) : AnyShapeStyle(.secondary))
+              .foregroundStyle(subtitle.isWarning ? AnyShapeStyle(ColorRoles.warningInk.style) : AnyShapeStyle(.secondary))
               .multilineTextAlignment(.center)
               .contentTransition(.opacity)
           }
@@ -111,7 +105,7 @@ struct SettingsChrome: ViewModifier {
       .scrollEdgeEffectStyle(.hard, for: .top)
       .toolbarBackground(Color(.systemGroupedBackground), for: .navigationBar)
       .toolbarBackgroundVisibility(.visible, for: .navigationBar)
-      .contentMargins(.top, 12, for: .scrollContent)
+      .contentMargins(.top, Spacing.small, for: .scrollContent)
       .scrollBounceBehavior(.basedOnSize)
       .navigationTitle(hero && !heroHidden ? "" : title)
       .navigationBarTitleDisplayMode(.inline)

@@ -46,6 +46,16 @@ struct DeckGridTile: View {
               lineWidth: isSelected ? DeckGridLayout.selectedEdge : 0.5
             )
           )
+          .overlay(alignment: .bottomLeading) {
+            if let name = tab.groupName {
+              DeckGroupBadge(name: name)
+            }
+          }
+          .background {
+            DeckCardShadow(corner: layout.corner, opacity: 0.12, radius: 14, offset: CGSize(width: 0, height: 4))
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+          }
           .modifier(DeckMorph(id: tab.id, namespace: morph))
           .contentShape(.dragPreview, shape)
           .contentShape(.contextMenuPreview, shape)
@@ -60,6 +70,7 @@ struct DeckGridTile: View {
           onCopy: { actions.copy(tab) },
           onPin: { actions.pin(tab) },
           onMove: { space in actions.move(tab, space) },
+          onGroup: { command in actions.group(tab, command) },
           onClose: { actions.close(tab) }
         )
       }
@@ -67,7 +78,6 @@ struct DeckGridTile: View {
         actions.beginDrag(tab)
         return Self.provider(for: tab)
       }
-      .shadow(color: .black.opacity(0.12), radius: 14, x: 0, y: 4)
       .onGeometryChange(for: CGRect.self) { proxy in proxy.frame(in: .global) } action: { faceFrame = $0 }
     }
     .offset(x: swipe)
@@ -76,7 +86,7 @@ struct DeckGridTile: View {
     .gesture(DeckPanGesture(rule: .horizontal(activation: DeckGridLayout.swipeActivation)) { event in handleSwipe(event) })
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(tab.isPrivate ? DeckCopy.incognitoTab : tab.displayTitle)
-    .accessibilityValue(tab.host)
+    .accessibilityValue(tab.groupName.map { tab.host.isEmpty ? $0 : tab.host + ", " + $0 } ?? tab.host)
     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     .accessibilityAction { actions.open(tab, faceFrame) }
     .accessibilityAction(named: "Close Tab") { actions.close(tab) }
@@ -89,7 +99,7 @@ struct DeckGridTile: View {
     } label: {
       Image(systemName: "xmark")
         .font(.system(size: DeckGridLayout.closeGlyph, weight: .medium))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary)
         .frame(width: DeckGridLayout.closePlate, height: DeckGridLayout.closePlate)
         .glassEffect(.regular.interactive(), in: .circle)
         .frame(width: HitTarget.minimum, height: HitTarget.minimum)
@@ -133,11 +143,12 @@ struct DeckGridTile: View {
         swipe = dx
         onSwipeClose(dx, velocity)
       } else {
-        withAnimation(Motion.handoff.animation(velocity: Double(velocity), over: Double(-dx))) { swipe = 0 }
+        let release = reduceMotion ? Motion.fade : Motion.snap.animation(velocity: Double(velocity), over: Double(-dx))
+        withAnimation(release) { swipe = 0 }
       }
     case .cancelled:
       app.haptics.end(&threshold, committed: false)
-      withAnimation(Motion.handoff.animation) { swipe = 0 }
+      withAnimation(Motion.snap.animation(reduceMotion: reduceMotion)) { swipe = 0 }
     }
   }
 }

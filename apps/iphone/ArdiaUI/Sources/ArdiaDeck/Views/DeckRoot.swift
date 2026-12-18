@@ -72,6 +72,8 @@ public struct DeckRoot: View {
     let deck = controller.deck
     transition.screen = CGSize(width: geometry.width, height: geometry.height)
     transition.screenCorner = geometry.screenCorner
+    transition.barTop = geometry.insets.barTopFromBottom
+    transition.spacesInBar = { [weak deck] in deck?.snapshot.syncOn ?? false }
     transition.reduceMotion = reduceMotion
     transition.cardFrameFor = { [weak deck] id in
       guard let deck else { return nil }
@@ -93,6 +95,9 @@ public struct DeckRoot: View {
       withAnimation(Motion.layout.animation(reduceMotion: reduceMotion)) { deck?.moveToSpace(tab, to: space) }
     }
     actions.beginDrag = { [weak deck] tab in deck?.beginDrag(tab.id) }
+    actions.group = { [weak deck] tab, command in
+      withAnimation(Motion.layout.animation(reduceMotion: reduceMotion)) { deck?.perform(command, for: tab) }
+    }
   }
 
   private func open(_ tab: DeckTab, from frame: CGRect, geometry: DeckGeometry) {
