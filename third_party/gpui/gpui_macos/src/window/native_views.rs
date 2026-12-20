@@ -43,7 +43,13 @@ use std::{
     sync::OnceLock,
 };
 
+mod first_responder;
 mod staging;
+
+use first_responder::{
+    FIRST_RESPONDER_REQUESTS, Responder, holder_of, input_target_for_focus, may_take_input,
+    reclaims_before_key_down,
+};
 
 pub(super) use staging::{cancel_pending, try_adopt};
 
@@ -539,15 +545,19 @@ impl NativeViews {
         native_window: *mut AnyObject,
         gpui_view: *mut AnyObject,
     ) -> InputHolder {
-        if responder.is_null() || responder == native_window {
-            InputHolder::Window
+        holder_of(if responder.is_null() {
+            Responder::Nothing
+        } else if responder == native_window {
+            Responder::Window
         } else if responder == gpui_view {
-            InputHolder::GpuiView
+            Responder::GpuiView
         } else if let Some(id) = self.containing(responder) {
-            InputHolder::NativeView(id)
+            Responder::InsideNativeView(id)
+        } else if encloses_gpui_view(responder, gpui_view) {
+            Responder::EnclosingGpuiView
         } else {
-            InputHolder::Other
-        }
+            Responder::Unrelated
+        })
     }
 
     /// The attached view that contains `responder`, if it is a view inside one.
@@ -570,6 +580,16 @@ impl NativeViews {
                 inside.then_some(attached.id)
             })
         }
+    }
+}
+
+fn encloses_gpui_view(responder: *mut AnyObject, gpui_view: *mut AnyObject) -> bool {
+    if responder.is_null() || gpui_view.is_null() {
+        return false;
+    }
+    unsafe {
+        let is_view: bool = msg_send![responder, isKindOfClass: class!(NSView)];
+        is_view && msg_send![gpui_view, isDescendantOf: responder]
     }
 }
 
@@ -966,11 +986,19 @@ impl Layout {
             .collect()
     }
 
+    fn forget_placement(&mut self, id: NativeViewId) {
+        self.placements.retain(|(placed, _, _)| *placed != id);
+    }
+
     pub(super) fn set_traffic_light(&mut self, request: Option<TrafficLightRequest>) {
         self.traffic_light = request;
         if request.is_some() {
             self.idle = false;
         }
+    }
+
+    pub(super) fn changes_composited_groups(&self, state: &MacWindowState) -> bool {
+        !self.reuse_surfaces && (!state.composited_groups.is_idle() || self.has_groups)
     }
 
     pub(super) fn changes_shown_materials(&self, state: &MacWindowState) -> bool {
@@ -981,7 +1009,7 @@ impl Layout {
                 .is_some_and(|backdrop| backdrop.holes_changed(&self.backdrop_holes))
             || !self.placements.is_empty()
             || self.traffic_light.is_some()
-            || (!self.reuse_surfaces && (!state.composited_groups.is_idle() || self.has_groups))
+            || self.changes_composited_groups(state)
         {
             return true;
         }
@@ -1142,7 +1170,8 @@ pub(super) fn plan_layout(
         &underlay.glass_backings(&scene.liquid_glass_regions),
         scale_factor,
         gpui_frame,
-    );
+    )
+    .join_pointers(scale_factor);
     let glass_idle = state
         .liquid_glass
         .as_ref()
@@ -1620,9 +1649,7 @@ pub(super) fn wake_behind(
     }
     let prepared = {
         let mut lock = window_state.lock();
-        if lock.closed.load(std::sync::atomic::Ordering::Acquire)
-            || !lock.deferred_presents.is_empty()
-        {
+        if lock.closed.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
         let Some((mut placement, behind_ptr)) = lock
@@ -1663,6 +1690,8 @@ pub(super) fn wake_behind(
         let gpui_view = lock.native_view.as_ptr();
         lock.native_views.stacked.clear();
         lock.native_views.drew_since_pointer_check = true;
+        lock.deferred_presents
+            .revise_layouts(|layout| layout.forget_placement(id));
         (gpui_view, view, container, behind_ptr, placement, corners)
     };
     let (gpui_view, view, container, behind_ptr, placement, corners) = prepared;
@@ -2325,16 +2354,26 @@ fn clamped_radii(radii: [f64; 4], width: f64, height: f64) -> [f64; 4] {
     radii.map(|radius| radius.max(0.).min(limit))
 }
 
-pub(super) unsafe fn set_rounded_path(
+pub(super) unsafe fn set_rounded_path(mask: &AnyObject, frame: [f64; 4], radii: [f64; 4]) {
+    unsafe { set_panel_path(mask, frame, radii, None) }
+}
+
+pub(super) unsafe fn set_panel_path(
     mask: &AnyObject,
     [left, bottom, width, height]: [f64; 4],
     [top_left, top_right, bottom_right, bottom_left]: [f64; 4],
+    pointer: Option<[[f64; 2]; 3]>,
 ) {
     let (right, top) = (left + width, bottom + height);
     let path = CGMutablePath::new();
     let no_transform = ptr::null();
     unsafe {
         CGMutablePath::move_to_point(Some(&path), no_transform, left + top_left, top);
+        if let Some(points) = pointer.filter(|p| p[1][1] > top) {
+            for [x, y] in points {
+                CGMutablePath::add_line_to_point(Some(&path), no_transform, x, y);
+            }
+        }
         CGMutablePath::add_arc_to_point(
             Some(&path),
             no_transform,
@@ -2353,6 +2392,11 @@ pub(super) unsafe fn set_rounded_path(
             bottom,
             bottom_right,
         );
+        if let Some(points) = pointer.filter(|p| p[1][1] < bottom) {
+            for [x, y] in points.into_iter().rev() {
+                CGMutablePath::add_line_to_point(Some(&path), no_transform, x, y);
+            }
+        }
         CGMutablePath::add_arc_to_point(
             Some(&path),
             no_transform,
@@ -2555,97 +2599,14 @@ unsafe extern "C-unwind" fn compare_stacking(
     }
 }
 
-/// What has, or is asking for, a window's keyboard input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputHolder {
-    /// The window itself, which has it when no view does.
-    Window,
-    /// The view GPUI draws its own content in.
-    GpuiView,
-    /// An attached native view, or a view inside it.
-    NativeView(NativeViewId),
-    /// A view GPUI didn't attach, such as a control the app or AppKit put in
-    /// the titlebar. GPUI's focus says nothing about those.
-    Other,
-}
-
-/// The native view GPUI has focused.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FocusedNativeView {
-    id: NativeViewId,
-    /// Whether it is on screen. A view can be focused before it is shown, and
-    /// stays focused when it is hidden.
-    shown: bool,
-    /// Whether it was asked to take keyboard input and didn't.
-    declined: bool,
-}
+type InputHolder = first_responder::InputHolder<NativeViewId>;
+type FocusedNativeView = first_responder::FocusedNativeView<NativeViewId>;
+type InputTarget = first_responder::InputTarget<NativeViewId>;
 
 #[derive(Debug, PartialEq)]
 enum InputMove {
     ToView(Retained<NSView>),
     ToGpuiView,
-}
-
-/// A view keyboard input is moved to so that it matches GPUI's focus.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputTarget {
-    GpuiView,
-    NativeView(NativeViewId),
-}
-
-/// Where keyboard input should move so that it matches GPUI's focus, or `None`
-/// to leave it with `current`.
-fn input_target_for_focus(
-    focused: Option<FocusedNativeView>,
-    current: InputHolder,
-) -> Option<InputTarget> {
-    let (target, holder) = match focused {
-        Some(FocusedNativeView {
-            id,
-            shown: true,
-            declined: false,
-        }) => (InputTarget::NativeView(id), InputHolder::NativeView(id)),
-        // A hidden view can't take keyboard input until it is shown, and a view
-        // that declined it would only decline again.
-        Some(_) | None => (InputTarget::GpuiView, InputHolder::GpuiView),
-    };
-    (current != InputHolder::Other && current != holder).then_some(target)
-}
-
-/// Whether `requested` may take keyboard input from `current` when AppKit or
-/// the view itself asks.
-///
-/// `clicked` is the native view a mouse press is being delivered to.
-/// `voice_over_reaches_it` is whether VoiceOver is on and `requested` is a
-/// native view on screen, which is where its cursor can go. A hidden view
-/// asking for keyboard input is a page script, VoiceOver or not.
-fn may_take_input(
-    requested: InputHolder,
-    current: InputHolder,
-    focused: Option<FocusedNativeView>,
-    clicked: Option<NativeViewId>,
-    voice_over_reaches_it: bool,
-) -> bool {
-    match requested {
-        // AppKit offers the GPUI view keyboard input on every press inside it.
-        // While GPUI's focus stays on a native view, taking it and handing it
-        // straight back would make the native view lose and regain keyboard
-        // input, so it is refused. A press that moves GPUI's focus does so
-        // first, and is accepted.
-        InputHolder::GpuiView => !matches!(
-            focused,
-            Some(FocusedNativeView { id, shown: true, .. }) if current == InputHolder::NativeView(id)
-        ),
-        // Web views ask for keyboard input on their own, such as when a page
-        // script focuses its window. Only GPUI's focus, a click, or VoiceOver's
-        // cursor may move it.
-        InputHolder::NativeView(requested) => {
-            focused.is_some_and(|focused| focused.id == requested)
-                || clicked == Some(requested)
-                || voice_over_reaches_it
-        }
-        InputHolder::Window | InputHolder::Other => true,
-    }
 }
 
 fn live_subview(view: &NSView, wanted: *const AnyObject) -> Option<Retained<NSView>> {
@@ -2676,7 +2637,6 @@ pub(super) fn set_focused(window_state: &Rc<Mutex<MacWindowState>>, id: Option<N
 /// A responder that is neither the window, the GPUI view, nor inside an
 /// attached view is left with keyboard input, such as a control the app or
 /// AppKit put in the titlebar. GPUI's focus says nothing about those.
-const FIRST_RESPONDER_REQUESTS: usize = 3;
 
 pub(super) fn reconcile_first_responder(window_state: &Rc<Mutex<MacWindowState>>) {
     // The window is asked to move first responder, and reconciles again as it
@@ -2921,6 +2881,7 @@ pub(super) unsafe fn route_send_event(
         let Some(window_state) = window_state else {
             return call_super();
         };
+        reclaim_root_input_before_key_down(&window_state, this, event);
         if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
             let key_code: u16 = msg_send![event, keyCode];
             if offer_key_down_before_native_view(&window_state, key_down) {
@@ -3173,10 +3134,6 @@ pub(super) unsafe fn route_make_first_responder(
         let Some(lock) = window_state.try_lock() else {
             return call_super();
         };
-        if lock.native_views.views.is_empty() {
-            drop(lock);
-            return call_super();
-        }
         let views = &lock.native_views;
         let gpui_view = lock.native_view.as_ptr();
         let native_window = lock.native_window;
@@ -3232,6 +3189,33 @@ pub(super) unsafe fn route_make_first_responder(
 
 /// Returns the key press `event` describes, if a native view would receive it.
 ///
+unsafe fn reclaim_root_input_before_key_down(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    window: &AnyObject,
+    event: *mut AnyObject,
+) {
+    unsafe {
+        let event_type: NSEventType = msg_send![event, type];
+        if event_type != NSEventType::KeyDown {
+            return;
+        }
+        let root_holds_input = {
+            let Some(lock) = window_state.try_lock() else {
+                return;
+            };
+            let first_responder: *mut AnyObject = msg_send![window, firstResponder];
+            reclaims_before_key_down(lock.native_views.holder(
+                first_responder,
+                lock.native_window,
+                lock.native_view.as_ptr(),
+            ))
+        };
+        if root_holds_input {
+            reconcile_first_responder(window_state);
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `window` must be a live GPUI window and `event` a live `NSEvent`.
@@ -3734,7 +3718,7 @@ mod tests {
 
     #[test]
     fn keyboard_input_follows_gpui_focus_except_from_views_gpui_did_not_attach() {
-        use InputHolder::{GpuiView, NativeView, Other, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other, Window};
         let shown = focused(1, true);
         let hidden = focused(1, false);
         let to_view = Some(InputTarget::NativeView(id(1)));
@@ -3766,7 +3750,7 @@ mod tests {
 
     #[test]
     fn views_take_keyboard_input_only_when_gpui_focus_a_click_or_voice_over_allows() {
-        use InputHolder::{GpuiView, NativeView, Other};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other};
         let (view, view_2) = (NativeView(id(1)), NativeView(id(2)));
         let (shown, hidden) = (focused(1, true), focused(1, false));
         let (click, click_2) = (Some(id(1)), Some(id(2)));
@@ -3798,7 +3782,7 @@ mod tests {
 
     #[test]
     fn a_view_that_declines_keyboard_input_leaves_it_with_the_gpui_view() {
-        use InputHolder::{GpuiView, NativeView, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Window};
         let declined = Some(FocusedNativeView {
             id: id(1),
             shown: true,

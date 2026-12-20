@@ -1003,8 +1003,9 @@ impl RenderOnce for BarView {
         } else {
             0.0
         };
-        let room = (self.width - fit::PADDING * 2.0 - other_width).max(0.0);
         let children: Vec<BookmarkId> = tree.children(bar_root.as_str()).to_vec();
+        let show_import = children.is_empty() && !self.import_dismissed;
+        let room = (self.width - 2.0 * fit::PADDING - other_width).max(0.0);
         let mut items: Vec<Item> = Vec::new();
         let mut used = 0.0;
         for id in &children {
@@ -1160,7 +1161,7 @@ impl RenderOnce for BarView {
             .items_center()
             .gap(px(fit::ITEM_GAP))
             .overflow_hidden();
-        if children.is_empty() && !self.import_dismissed {
+        if show_import {
             row = row.child(import_button(&ctx, ink, self.window_handle));
         } else if children.is_empty() {
             row = row.child(

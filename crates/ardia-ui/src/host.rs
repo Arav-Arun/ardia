@@ -1,3 +1,4 @@
+use crate::window::swipe_overlay::{PageSwipe, SwipeHaptic, SwipeList};
 use std::sync::Arc;
 
 use ardia_engine::{
@@ -14,6 +15,8 @@ use crate::pages::reader::ReaderStatus;
 pub use dispatched_new_tab::DispatchedNewTab;
 
 mod dispatched_new_tab;
+
+pub type PipTabs = smallvec::SmallVec<[TabId; 1]>;
 
 pub const SETTINGS_WINDOW_ID: &str = "settings";
 
@@ -78,6 +81,7 @@ pub enum UpdateCommand {
     SetAutomatic(bool),
     SetChannel(UpdateChannel),
     Check,
+    PrepareInstall,
     Install,
 }
 
@@ -451,6 +455,8 @@ pub trait UiHost: Send + Sync + 'static {
     fn media_artwork(&self, _profile: &ProfileId, _url: &str) -> Option<Arc<Image>> {
         None
     }
+
+    fn media_pip_tabs(&self) -> PipTabs;
 
     fn media_pip_open(&self, _tab_id: &TabId) -> bool {
         false
@@ -947,14 +953,13 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn take_page_swipes(
-        &self,
-        _window_id: &WindowId,
-    ) -> Vec<crate::window::swipe_overlay::PageSwipe> {
+    fn take_page_swipes(&self, _window_id: &WindowId) -> Vec<PageSwipe> {
         Vec::new()
     }
 
-    fn note_swipe_list(&self, _window_id: &WindowId, _open: bool) {}
+    fn cancel_pending_page_swipes(&self, _: &WindowId) {}
+
+    fn note_swipe_list(&self, _: &WindowId, _: SwipeList) {}
 
     fn take_user_zooms(&self, _window_id: &WindowId) -> Vec<TabId> {
         Vec::new()
@@ -969,7 +974,7 @@ pub trait UiHost: Send + Sync + 'static {
         false
     }
 
-    fn swipe_haptic(&self, _haptic: crate::window::swipe_overlay::SwipeHaptic) {}
+    fn swipe_haptic(&self, _haptic: SwipeHaptic) {}
 
     fn frozen_picture(&self, _window_id: &WindowId) -> Option<Arc<Image>> {
         None
@@ -1105,15 +1110,15 @@ pub trait UiHost: Send + Sync + 'static {
         Vec::new()
     }
 
-    fn set_meadow_alpha(&self, alpha: f64) {
-        let _ = alpha;
-    }
+    fn set_meadow_alpha(&self, _alpha: f64) {}
 
     fn close_meadow(&self) {}
 
     fn app_active(&self) -> bool {
         true
     }
+
+    fn window_activation_changed(&self) {}
 
     fn watch_sidebar_edge(
         &self,
@@ -1147,9 +1152,7 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn update_command(&self, command: UpdateCommand) {
-        let _ = command;
-    }
+    fn update_command(&self, _command: UpdateCommand) {}
 
     fn pending_update(&self) -> Option<PendingUpdate> {
         None

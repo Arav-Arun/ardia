@@ -1,15 +1,18 @@
-mod freeze;
+pub mod expect;
 mod hist;
 mod names;
-mod record;
+#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
+mod platform;
 pub mod report;
-mod runloop;
+use platform::{freeze, record, runloop};
 pub mod strict;
 pub mod trace;
 
+pub use expect::gate;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -20,13 +23,14 @@ pub use freeze::{
 pub use hist::{BUCKETS, Histogram, Snapshot, bucket_of, bucket_range};
 pub use names::{FrameMetric, FrameSlot, InputKind, Span, field_name};
 pub use record::{
-    ActionRow, CommandGuard, ENABLED, FRAME_BUDGET_US, FrameCounts, FramePacer, Hang, InputLatency,
-    LATENCY_BAND_NAMES, LATENCY_BANDS_US, Opening, PresentedFrame, STALL_FLOOR_US, SpanGuard,
-    WindowFrameMark, WindowFrames, actions, command, current_span, frame_counts, hang_total,
-    input_waited, keystroke_began, keystroke_handled, latency_band, main_busy_for,
-    mark_main_thread, note_input, note_window_input, now_ns, recent_hangs, record,
-    record_input_latency, record_latency_since, record_since, set_action_in_flight, span,
-    static_bytes, window_frame_counts, window_frame_mark, window_frames_since, window_opening,
+    ActionRow, CommandGuard, ENABLED, FRAME_BUDGET_US, FrameActivity, FrameCadence, FrameCounts,
+    FramePacer, Hang, InputLatency, LATENCY_BAND_NAMES, LATENCY_BANDS_US, Opening, PresentedFrame,
+    STALL_FLOOR_US, SpanGuard, WindowFps, WindowFrameMark, WindowFrames, actions, command,
+    current_span, frame_counts, hang_total, input_waited, keystroke_began, keystroke_handled,
+    latency_band, main_busy_for, mark_main_thread, note_input, note_window_input, now_ns,
+    recent_hangs, record, record_input_latency, record_latency_since, record_since,
+    set_action_in_flight, span, static_bytes, window_frame_counts, window_frame_mark,
+    window_frames_since, window_opening,
 };
 
 pub const ENV: &str = "ARDIA_PROFILE";
@@ -77,18 +81,18 @@ struct Started {
 static STARTED: OnceLock<Started> = OnceLock::new();
 static TELEMETRY: Mutex<Option<(Consent, Sink)>> = Mutex::new(None);
 static STOPPING: AtomicBool = AtomicBool::new(false);
-static REPORT_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+type ReporterWake = (mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>);
+static REPORT_WAKE: OnceLock<ReporterWake> = OnceLock::new();
 
-fn report_wake() -> &'static (Mutex<bool>, Condvar) {
-    REPORT_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+fn report_wake() -> &'static ReporterWake {
+    REPORT_WAKE.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        (sender, Mutex::new(receiver))
+    })
 }
 
 pub(crate) fn wake_reporter() {
-    let (lock, condvar) = report_wake();
-    if let Ok(mut woken) = lock.lock() {
-        *woken = true;
-        condvar.notify_all();
-    }
+    let _ = report_wake().0.try_send(());
 }
 
 pub fn notify_consent_change() {
@@ -123,6 +127,9 @@ pub fn start(mode: Mode, data_dir: Option<&Path>) -> bool {
     }
     if mode == Mode::Trace {
         trace::start(trace::CAPACITY);
+    }
+    if let Some(dir) = data_dir {
+        expect::launched(dir, wall_ms());
     }
     if strict::enabled() {
         log::info!(target: "ardia::strict", "strict mode on: main-thread blocking, frames over {} ms and allocation-heavy frames are logged (ARDIA_STRICT=0 silences)", strict::FRAME_LIMIT_US / 1_000);
@@ -189,6 +196,7 @@ fn write_trace(write: fn(&Path) -> std::io::Result<usize>) {
 
 pub fn stop() {
     STOPPING.store(true, Ordering::SeqCst);
+    expect::quitting(wall_ms(), current_epoch().as_deref());
     freeze::stop_watching();
     wake_reporter();
     write_trace(trace::finish);
@@ -197,42 +205,64 @@ pub fn stop() {
 #[cfg(test)]
 pub(crate) fn reset_telemetry_for_tests() {
     STOPPING.store(false, Ordering::Release);
-    if let Ok(mut woken) = report_wake().0.lock() {
-        *woken = false;
+    if let Ok(receiver) = report_wake().1.lock() {
+        let _ = receiver.try_recv();
     }
     if let Ok(mut slot) = TELEMETRY.lock() {
         *slot = None;
     }
 }
 
-fn wait_report_wake(timeout: Option<Duration>) -> bool {
-    let (lock, condvar) = report_wake();
-    let Ok(mut woken) = lock.lock() else {
-        if let Some(timeout) = timeout {
-            std::thread::sleep(timeout);
-        }
-        return false;
-    };
-    if *woken || STOPPING.load(Ordering::Acquire) {
-        return std::mem::take(&mut *woken);
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn sooner(wait: Option<Duration>, due_ns: Option<u64>) -> Option<Duration> {
+    match (wait, due_ns.map(Duration::from_nanos)) {
+        (Some(wait), Some(due)) => Some(wait.min(due)),
+        (wait, due) => wait.or(due),
     }
+}
+
+fn current_epoch() -> Option<String> {
+    let (consent, _) = TELEMETRY.lock().ok().and_then(|slot| slot.clone())?;
+    consent().filter(|epoch| !epoch.is_empty())
+}
+
+fn send_expectations(now_ns: u64) -> usize {
+    let wired = TELEMETRY.lock().ok().and_then(|slot| slot.clone());
+    let epoch = wired
+        .as_ref()
+        .and_then(|(consent, _)| consent())
+        .filter(|epoch| !epoch.is_empty());
+    let delivery = match (&wired, epoch.as_deref()) {
+        (None, _) => expect::Delivery::Unwired,
+        (Some(_), None) => expect::Delivery::Off,
+        (Some(_), Some(epoch)) => expect::Delivery::On(epoch),
+    };
+    let events = expect::drain(now_ns, delivery);
+    let (Some((_, sink)), Some(epoch)) = (wired, epoch) else {
+        return 0;
+    };
+    let sent = events.len();
+    for (name, fields) in events {
+        sink(name, fields, &epoch);
+    }
+    sent
+}
+
+fn wait_report_wake(timeout: Option<Duration>) -> bool {
+    let receiver = report_wake()
+        .1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match timeout {
-        Some(timeout) if !timeout.is_zero() => {
-            if let Ok((mut guard, _)) = condvar.wait_timeout(woken, timeout) {
-                return std::mem::take(&mut *guard);
-            }
-            false
-        }
-        Some(_) => false,
-        None => {
-            while !*woken && !STOPPING.load(Ordering::Acquire) {
-                match condvar.wait(woken) {
-                    Ok(guard) => woken = guard,
-                    Err(_) => return false,
-                }
-            }
-            std::mem::take(&mut *woken)
-        }
+        Some(limit) => receiver.recv_timeout(limit).is_ok(),
+        None => receiver.recv().is_ok(),
     }
 }
 
@@ -245,22 +275,30 @@ fn run_report_loop(mode: Mode, started: Instant, interval: Duration) {
     let mut last_summary: Option<report::Totals> = None;
     let mut written = 0;
     let mut last_telemetry = Instant::now();
+    let mut last_diagnostic = last_telemetry;
     send_telemetry(&mut telemetry, Instant::now(), interval);
     while !STOPPING.load(Ordering::Acquire) {
         let wait = match mode {
             Mode::On => telemetry.next_due_in(Instant::now(), interval),
-            Mode::Summary | Mode::Trace => Some(mode.tick()),
+            Mode::Summary | Mode::Trace => {
+                Some(mode.tick().saturating_sub(last_diagnostic.elapsed()))
+            }
         };
-        let woken = wait_report_wake(wait);
+        let woken = wait_report_wake(sooner(wait, expect::due_in_ns(now_ns())));
         if STOPPING.load(Ordering::Acquire) {
             break;
         }
-        if mode == Mode::Summary {
+        send_expectations(now_ns());
+        let diagnostic_due = last_diagnostic.elapsed() >= mode.tick();
+        if diagnostic_due {
+            last_diagnostic = Instant::now();
+        }
+        if diagnostic_due && mode == Mode::Summary {
             let now = report::totals();
             log::info!(target: "ardia::profile", "{}", report::summary_text(last_summary.as_ref(), &now, 10));
             last_summary = Some(now);
         }
-        if mode == Mode::Trace && trace::pushed() != written {
+        if diagnostic_due && mode == Mode::Trace && trace::pushed() != written {
             written = trace::pushed();
             flush();
         }
@@ -1153,6 +1191,7 @@ mod overhead {
     #[ignore = "@mantrakp04 until 2027-02-28: opt-in timing measurement, cargo test --release -p ardia-profile -- --ignored --nocapture, #4901"]
     fn per_frame_and_per_span_cost() {
         let _guard = tests::GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
         mark_main_thread();
         const ROUNDS: u32 = 2_000_000;
         let clock_ns = bench(ROUNDS, |_| {
@@ -1178,6 +1217,44 @@ mod overhead {
             };
             windows[std::hint::black_box(n as usize % 3)].presented(&frame);
         });
+        const MISS_EVERY: u32 = 60;
+        const BATCH_MISSES: u32 = 32;
+        const BATCH_FRAMES: u32 = BATCH_MISSES * MISS_EVERY;
+        const BATCHES: u32 = ROUNDS / BATCH_FRAMES;
+        for enabled in [false, true, true, false] {
+            record::report_fps(enabled);
+            let expected_events = if enabled { BATCH_MISSES as usize } else { 0 };
+            let cadence = FrameCadence::new(FrameSlot::Main);
+            let totals = || record::fps_totals()[FrameSlot::Main as usize];
+            let before = totals();
+            let tick = Duration::from_nanos(8_333_333);
+            let mut at = Duration::ZERO;
+            let mut cost = 0.0;
+            for _ in 0..BATCHES {
+                cost += bench(BATCH_FRAMES, |i| {
+                    cadence.submit(
+                        Some(tick),
+                        Some(FrameActivity::ProfileSwipe),
+                        Duration::from_millis(2),
+                        Some(i as usize),
+                    );
+                    let miss = (i + 1).is_multiple_of(MISS_EVERY);
+                    at += tick * if miss { 2 } else { 1 };
+                    cadence.displayed(i as usize, at);
+                });
+                assert_eq!(wait_report_wake(Some(Duration::ZERO)), enabled);
+                assert_eq!(record::take_fps_events(0).len(), expected_events);
+            }
+            let mut fields = Map::new();
+            totals().write(&before, &mut fields, "");
+            assert_eq!(fields["fps_intervals"], BATCH_FRAMES * BATCHES - 1);
+            assert_eq!(fields["missed_refreshes"], BATCH_MISSES * BATCHES);
+            assert_eq!(fields["fps_source"], "displayed");
+            let cost = cost / f64::from(BATCHES);
+            println!(
+                "cadence reporting={enabled} submit+display {cost:.1} ns/frame, one missed refresh every {MISS_EVERY} frames, queue drains excluded"
+            );
+        }
         let event_time = Instant::now();
         let input_ns = bench(ROUNDS, |n| {
             record_input_latency(
