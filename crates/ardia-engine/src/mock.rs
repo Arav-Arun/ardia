@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 mod capture_fixtures;
 pub mod navigation;
 mod services;
+mod side_panels;
 
 use crate::BrowserEngine;
 use crate::commands::*;
@@ -134,11 +135,8 @@ struct MockState {
     held_native_display_picks: VecDeque<Responder<Option<String>>>,
     tracing: bool,
     extension_popups: BTreeMap<String, String>,
-    tab_side_panels: BTreeMap<(EngineTabId, String), String>,
-    side_panels_off_by_default: BTreeSet<String>,
-    side_panels_on_action_click: HashSet<String>,
+    side_panels: side_panels::SidePanels,
     no_extension_views: bool,
-    tabs_without_side_panels: HashSet<EngineTabId>,
     leave_prompts: BTreeMap<EngineTabId, LeaveAsker>,
     chosen_files: Vec<PathBuf>,
     refuses_popup_windows: bool,
@@ -653,42 +651,8 @@ impl MockBrowserEngine {
         };
     }
 
-    pub fn set_side_panel_off_by_default(&self, extension_id: &str) {
-        self.state
-            .lock()
-            .side_panels_off_by_default
-            .insert(extension_id.to_owned());
-    }
-
-    pub fn set_tab_side_panel(&self, tab: EngineTabId, extension_id: &str, path: &str) {
-        self.state
-            .lock()
-            .tab_side_panels
-            .insert((tab, extension_id.to_owned()), path.to_owned());
-    }
-
     pub fn set_extension_views_unsupported(&self, unsupported: bool) {
         self.state.lock().no_extension_views = unsupported;
-    }
-
-    pub fn set_side_panel_on_action_click(&self, extension_id: &str, opens: bool) {
-        let mut state = self.state.lock();
-        if opens {
-            state
-                .side_panels_on_action_click
-                .insert(extension_id.to_owned());
-        } else {
-            state.side_panels_on_action_click.remove(extension_id);
-        }
-    }
-
-    pub fn set_tab_has_side_panels(&self, tab: EngineTabId, has: bool) {
-        let mut state = self.state.lock();
-        if has {
-            state.tabs_without_side_panels.remove(&tab);
-        } else {
-            state.tabs_without_side_panels.insert(tab);
-        }
     }
 
     pub fn set_asks_before_leaving(&self, tab: EngineTabId, asks: bool) -> EngineResult<()> {
@@ -2435,7 +2399,7 @@ impl BrowserEngine for MockBrowserEngine {
         state.tab(tab)?;
         Ok(if extension_id.is_empty() {
             "none".into()
-        } else if state.side_panels_on_action_click.contains(extension_id) {
+        } else if state.side_panels.opens_on_action_click(extension_id) {
             "sidePanel".into()
         } else {
             "popup".into()
@@ -2469,15 +2433,7 @@ impl BrowserEngine for MockBrowserEngine {
     fn side_panel_url(&self, tab: EngineTabId, extension_id: &str) -> EngineResult<Option<String>> {
         let mut state = self.state.lock();
         state.tab(tab)?;
-        if state.tabs_without_side_panels.contains(&tab) {
-            return Ok(None);
-        }
-        let path = match state.tab_side_panels.get(&(tab, extension_id.to_owned())) {
-            Some(path) => path.as_str(),
-            None if state.side_panels_off_by_default.contains(extension_id) => return Ok(None),
-            None => "panel.html",
-        };
-        Ok((!extension_id.is_empty()).then(|| format!("chrome-extension://{extension_id}/{path}")))
+        Ok(state.side_panels.url(tab, extension_id))
     }
 
     fn evaluate_js(&self, tab: EngineTabId, code: &str) -> Reply<Option<Value>> {
