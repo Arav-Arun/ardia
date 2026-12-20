@@ -4,10 +4,14 @@ mod drag_snapshot;
 mod insets;
 mod peek;
 mod slots;
+mod widths;
 use drag_snapshot::DragGeometry;
 use peek::disarm_peek_at_edge;
 pub use peek::*;
 use slots::{strip_body, tab_chip_tucked};
+#[cfg(test)]
+pub(crate) use widths::STALE_STRIP_WIDTHS_KEPT;
+use widths::{StripWidths, WidthKey};
 
 pub use insets::{full_screen_menu_right, peek_controls_right, strip_left, strip_right};
 
@@ -71,70 +75,6 @@ const KEEP_REVEALING_WINDOW: std::time::Duration = std::time::Duration::from_mil
 
 type ScrollMemo = (ScrollHandle, Option<Revealed>);
 
-pub(crate) const STALE_STRIP_WIDTHS_KEPT: usize = 512;
-
-type WidthKey = (String, u32);
-
-#[derive(Default)]
-struct StripWidths {
-    widths: HashMap<WidthKey, (f32, u64)>,
-    shown: HashMap<WindowId, Vec<WidthKey>>,
-    clock: u64,
-}
-
-impl StripWidths {
-    fn width(&self, key: &WidthKey) -> Option<f32> {
-        self.widths.get(key).map(|(width, _)| *width)
-    }
-
-    fn note(&mut self, key: WidthKey, width: f32) {
-        self.clock += 1;
-        self.widths.insert(key, (width, self.clock));
-        let shown: usize = self.shown.values().map(Vec::len).sum();
-        if self.widths.len() > shown + STALE_STRIP_WIDTHS_KEPT {
-            self.forget_stale();
-        }
-    }
-
-    fn show(&mut self, window: &WindowId, keys: Vec<WidthKey>) {
-        if self.shown.get(window) == Some(&keys) {
-            return;
-        }
-        self.clock += 1;
-        for key in &keys {
-            if let Some((_, used)) = self.widths.get_mut(key) {
-                *used = self.clock;
-            }
-        }
-        self.shown.insert(window.clone(), keys);
-        self.forget_stale();
-    }
-
-    fn forget_window(&mut self, window: &WindowId) {
-        if self.shown.remove(window).is_some() {
-            self.forget_stale();
-        }
-    }
-
-    fn forget_stale(&mut self) {
-        let shown: HashSet<&WidthKey> = self.shown.values().flatten().collect();
-        let mut stale: Vec<(u64, WidthKey)> = self
-            .widths
-            .iter()
-            .filter(|(key, _)| !shown.contains(key))
-            .map(|(key, (_, used))| (*used, key.clone()))
-            .collect();
-        if stale.len() <= STALE_STRIP_WIDTHS_KEPT {
-            return;
-        }
-        let excess = stale.len() - STALE_STRIP_WIDTHS_KEPT * 3 / 4;
-        stale.sort_unstable_by_key(|(used, _)| *used);
-        for (_, key) in stale.into_iter().take(excess) {
-            self.widths.remove(&key);
-        }
-    }
-}
-
 thread_local! {
     static MEASURED: RefCell<StripWidths> = RefCell::new(StripWidths::default());
     static SCROLLS: RefCell<HashMap<WindowId, ScrollMemo>> = RefCell::new(HashMap::new());
@@ -145,7 +85,7 @@ fn width_key(text: &str, size: f32) -> WidthKey {
 }
 
 fn measured(text: &str, size: f32) -> Option<f32> {
-    MEASURED.with(|m| m.borrow().width(&width_key(text, size)))
+    MEASURED.with(|m| m.borrow().width(text, size.to_bits()))
 }
 
 fn note_measured(text: String, size: f32, width: f32) {
@@ -154,7 +94,7 @@ fn note_measured(text: String, size: f32, width: f32) {
 
 #[cfg(test)]
 pub(crate) fn measured_widths() -> usize {
-    MEASURED.with(|m| m.borrow().widths.len())
+    MEASURED.with(|m| m.borrow().count)
 }
 
 fn measure_probe(window: &WindowId, texts: Vec<(String, f32)>) -> AnyElement {
@@ -2769,7 +2709,7 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                         ))
                     },
                 )
-                .when(c.host.agent_holds(id), |this| {
+                .when(c.host.agent_holds_in(c.state, id), |this| {
                     this.child(crate::sidebar::tab_row::agent_mark(
                         c,
                         id,
@@ -4420,7 +4360,7 @@ pub fn tab_strip(c: &Chrome, rect: Rect) -> AnyElement {
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             crate::sidebar::header::titlebar_press(event, window)
         })
-        .child(disarm_peek_at_edge(c.window.id.clone(), c.layout.width))
+        .child(disarm_peek_at_edge(c.window.id.clone(), c.layout))
         .child(crate::sidebar::strip_motion::frame_driver(presence_running))
         .child(strip_body(
             c,
@@ -4539,13 +4479,21 @@ mod tests {
         }
         for _ in 0..3 {
             widths.show(&window, shown.clone());
-            assert!(shown.iter().all(|key| widths.width(key).is_some()));
+            assert!(
+                shown
+                    .iter()
+                    .all(|key| widths.width(&key.0, key.1).is_some())
+            );
         }
         widths.show(&window, shown[..10].to_vec());
-        assert!(shown[..10].iter().all(|key| widths.width(key).is_some()));
-        assert!(widths.widths.len() <= 10 + STALE_STRIP_WIDTHS_KEPT);
+        assert!(
+            shown[..10]
+                .iter()
+                .all(|key| widths.width(&key.0, key.1).is_some())
+        );
+        assert!(widths.count <= 10 + STALE_STRIP_WIDTHS_KEPT);
         widths.forget_window(&window);
-        assert!(widths.widths.len() <= STALE_STRIP_WIDTHS_KEPT);
+        assert!(widths.count <= STALE_STRIP_WIDTHS_KEPT);
     }
 
     #[test]
@@ -4772,8 +4720,8 @@ mod tests {
                     let gap = f32::from(px(left)) - green;
                     let expected = (65.25 * scale - 53.0).max(8.0 * scale);
                     assert!((gap - expected).abs() < 0.001);
-                    assert!(!over_peek_edge((green - 0.1) / scale, 1.0, chrome.width));
-                    assert!(over_peek_edge(left, 1.0, chrome.width));
+                    let band = |x| over_peek_edge(x, 1.0, PeekEdge::of(&chrome));
+                    assert!(!band((green - 0.1) / scale) && band(left));
                 }
             });
         }

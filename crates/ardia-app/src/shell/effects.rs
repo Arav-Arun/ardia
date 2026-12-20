@@ -74,6 +74,7 @@ impl Shell {
             ShellEffect::OpenOnboardingPicker => {
                 self.show_utility(UtilityWindowKind::Onboarding, false, cx)
             }
+            ShellEffect::IntroClosed { was_active } => self.intro_closed(was_active, cx),
             ShellEffect::UtilityCommand { kind, command } => {
                 if let Some(handle) = self.utility.get(&kind).copied() {
                     let ran = handle.update(cx, |_, window, cx| {
@@ -407,7 +408,27 @@ impl Shell {
             ShellEffect::MinimizeAll => crate::app_commands::minimize_all(cx),
             ShellEffect::ArrangeInFront => crate::app_commands::arrange_in_front(cx),
             ShellEffect::ToggleLittleSearch => self.toggle_little_search(cx),
-            ShellEffect::TrimMemory => cx.trim_memory(),
+            ShellEffect::TrimMemory => {
+                let state = self.coordinator.store().snapshot();
+                let active_tabs: std::collections::HashSet<_> = state
+                    .windows
+                    .values()
+                    .filter_map(|window| window.active_tab().cloned())
+                    .collect();
+                let active_profiles: std::collections::HashSet<_> = state
+                    .windows
+                    .values()
+                    .map(|window| window.profile_id.clone())
+                    .collect();
+                let aggressive = crate::system_state::current_for(
+                    self.coordinator.config().force_low_power,
+                )
+                .memory_pressure
+                    == crate::system_state::MemoryPressure::Critical;
+                cx.trim_memory();
+                ardia_ui::trim_memory_caches(aggressive, &active_tabs, &active_profiles);
+                self.coordinator.trim_cold_caches(aggressive);
+            }
             ShellEffect::ShowAbout => {
                 crate::app_commands::show_about_panel(self.coordinator.config().background)
             }
