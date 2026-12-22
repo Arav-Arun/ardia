@@ -985,6 +985,50 @@ fn a_toolbar_click_under_a_peek_opens_the_side_panel_of_the_tab_it_ran_on() {
 }
 
 #[test]
+fn a_toolbar_click_under_a_peek_reopens_the_peeks_own_side_panel_page() {
+    let h = Harness::new(CoordinatorConfig::default(), |engine| {
+        extensions_engine(engine);
+        engine.set_side_panel_on_action_click("alpha", true);
+    });
+    let window = h.window();
+    let first = h.active();
+    h.loaded_extensions(&window);
+    let click = |tab: &TabId| {
+        h.app
+            .extension_command(ardia_ui::host::ExtensionCommand::ExecuteAction {
+                tab: tab.clone(),
+                extension_id: "alpha".into(),
+            });
+        h.app.pump();
+        let _ = h.app.side_panel(&window);
+        h.app.pump();
+        h.app.side_panel(&window).is_some()
+    };
+    let own_page = |tab: &TabId, path: &str| {
+        h.engine
+            .set_tab_side_panel(h.app.engine_tab(tab).expect("a live page"), "alpha", path);
+    };
+    own_page(&first, "first.html");
+    assert!(click(&first), "the panel opens on the first tab");
+    let second = h.new_tab(NewTab {
+        url: Some("https://second.example/".into()),
+        ..NewTab::default()
+    });
+    own_page(&second, "second.html");
+    let peek = h.open_peek("https://peek-panel.example/");
+    own_page(&peek, "peek.html");
+    let _ = h.app.side_panel(&window);
+    h.app.pump();
+    assert!(
+        h.app.side_panel(&window).is_some(),
+        "the peek shows its own panel page"
+    );
+
+    assert!(!click(&second), "a click under the peek closes it");
+    assert!(click(&second), "the next click opens it again");
+}
+
+#[test]
 fn extension_install_signals_refresh_the_menu_toolbar_and_settings_before_registry_delivery() {
     let id = "a".repeat(32);
     for (topic, profile) in [

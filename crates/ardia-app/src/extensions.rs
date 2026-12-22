@@ -1274,10 +1274,8 @@ impl AppCoordinator {
             }
         } else {
             self.open_side_panel(window, page, extension_id);
-            if let Some(shown) = shown_page
-                && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
-            {
-                entry.closed_tabs.remove(&shown);
+            if let Some(shown) = shown_page {
+                self.forget_side_panel_close(window, &shown, extension_id);
             }
         }
     }
@@ -1332,13 +1330,10 @@ impl AppCoordinator {
                 },
             );
         }
+        if let Some(tab) = &page {
+            self.forget_side_panel_close(window, tab, extension_id);
+        }
         if let Some(entry) = self.bridge.lock().side_panels.get_mut(window) {
-            if let Some(tab) = &page {
-                entry.closed_tabs.remove(tab);
-                for (_, tabs) in entry.closed_pages.drain() {
-                    entry.closed_tabs.retain(|closed| !tabs.contains(closed));
-                }
-            }
             entry.opened = SIDE_PANEL_OPENS.fetch_add(1, Ordering::Relaxed) + 1;
         }
         self.sync_side_panel_on(window, page);

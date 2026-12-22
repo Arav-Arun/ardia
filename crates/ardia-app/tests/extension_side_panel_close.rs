@@ -327,3 +327,51 @@ fn closing_the_panel_right_after_a_tab_switch_closes_the_page_it_shows() {
     );
     app.begin_shutdown();
 }
+
+#[test]
+fn reopening_one_tabs_panel_leaves_another_tabs_closed_panel_closed() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        own_panel_page(&engine, &app, &two, "panel.html?tab=2");
+        own_panel_page(&engine, &app, &three, "panel.html?tab=3");
+        switch_to(&app, &window, &one);
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
+        show(&app, &window);
+        for tab in [&one, &two, &three] {
+            switch_to(&app, &window, tab);
+            assert!(showing(&app, &window), "each tab shows its own panel page");
+        }
+
+        for tab in [&one, &two] {
+            switch_to(&app, &window, tab);
+            close(&app, &window, by);
+            assert!(!showing(&app, &window));
+        }
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
+        show(&app, &window);
+        assert!(showing(&app, &window), "the second tab's panel opens again");
+
+        switch_to(&app, &window, &one);
+        assert!(
+            !showing(&app, &window),
+            "the first tab's panel stays closed"
+        );
+        switch_to(&app, &window, &two);
+        assert!(showing(&app, &window), "the second tab's panel stays open");
+        switch_to(&app, &window, &three);
+        assert!(showing(&app, &window), "the third tab's panel never closed");
+        app.begin_shutdown();
+    }
+}
