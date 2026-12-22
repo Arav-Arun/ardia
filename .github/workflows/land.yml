@@ -13,10 +13,13 @@ on:
       - Engine CI
       - Engine series
       - GPUI
+      - Kani
       - Linux
       - Linux engine fixtures
       - Mobile core
+      - Perf gate tests
       - Rust
+      - Verus
       - Vouch
       - Windows
       - Windows engine inputs

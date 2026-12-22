@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ardia_engine::{EngineTabId, ExtensionActionStates, ExtensionViewKind, Services, TabCommand};
 use ardia_state::extension_rules::ExtensionInstallSource;
@@ -12,7 +12,9 @@ use crate::coordinator::AppCoordinator;
 
 mod actions;
 mod changes;
+mod commands;
 mod icons;
+mod popup_focus;
 
 pub(crate) use icons::TabActions;
 mod side_panel_close;
@@ -171,6 +173,8 @@ impl Drop for CrxInstallSlot {
     }
 }
 
+static SIDE_PANEL_OPENS: AtomicU64 = AtomicU64::new(0);
+
 pub const POPUP_SIZE: (f32, f32) = (25.0, 25.0);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +196,7 @@ pub struct SidePanelEntry {
     pub cards: Vec<SidePanelCard>,
     pub synced_for: Option<TabId>,
     pub sync_queued: bool,
+    pub opened: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1071,6 +1076,7 @@ impl AppCoordinator {
                     sized: false,
                 },
             );
+            bridge.mirror_escape_facts(window);
         }
         if self.hands_out_page_views()
             && let (Some(side), Ok(view)) = (self.side(), engine.native_view_handle(opened))
@@ -1103,7 +1109,12 @@ impl AppCoordinator {
     }
 
     pub(crate) fn close_popup(&self, window: &WindowId) {
-        let Some(entry) = self.bridge.lock().popups.remove(window) else {
+        let Some(entry) = ({
+            let mut bridge = self.bridge.lock();
+            let entry = bridge.popups.remove(window);
+            bridge.mirror_escape_facts(window);
+            entry
+        }) else {
             return;
         };
         self.bridge.lock().popup_tabs.remove(&entry.engine_tab);
@@ -1321,13 +1332,14 @@ impl AppCoordinator {
                 },
             );
         }
-        if let Some(tab) = &page
-            && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
-        {
-            entry.closed_tabs.remove(tab);
-            for (_, tabs) in entry.closed_pages.drain() {
-                entry.closed_tabs.retain(|closed| !tabs.contains(closed));
+        if let Some(entry) = self.bridge.lock().side_panels.get_mut(window) {
+            if let Some(tab) = &page {
+                entry.closed_tabs.remove(tab);
+                for (_, tabs) in entry.closed_pages.drain() {
+                    entry.closed_tabs.retain(|closed| !tabs.contains(closed));
+                }
             }
+            entry.opened = SIDE_PANEL_OPENS.fetch_add(1, Ordering::Relaxed) + 1;
         }
         self.sync_side_panel_on(window, page);
     }
@@ -1603,6 +1615,7 @@ impl AppCoordinator {
             title,
             icon: item.and_then(|item| item.icon.clone()),
             view,
+            opened: entry.opened,
         })
     }
 
@@ -1911,6 +1924,7 @@ impl AppCoordinator {
                 Some(entry) if entry.engine_tab == tab => bridge.popups.remove(&window).is_some(),
                 _ => false,
             };
+            bridge.mirror_escape_facts(&window);
             let panel = match bridge.side_panels.get_mut(&window) {
                 Some(entry) if entry.cards.iter().any(|card| card.engine_tab == tab) => {
                     entry.cards.retain(|card| card.engine_tab != tab);

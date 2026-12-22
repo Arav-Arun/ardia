@@ -195,6 +195,9 @@ impl Shell {
             }
             ShellEffect::InstallMenu => self.menus.invalidate(),
             ShellEffect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            ShellEffect::CopyImage(png) => cx.write_to_clipboard(ClipboardItem::new_image(
+                &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+            )),
             ShellEffect::SyntheticInput { window, steps } => {
                 let found = if window.as_str() == crate::synthetic_input::IMPORT_WINDOW {
                     cx.windows().into_iter().find(|handle| {
@@ -407,7 +410,9 @@ impl Shell {
             }
             ShellEffect::MinimizeAll => crate::app_commands::minimize_all(cx),
             ShellEffect::ArrangeInFront => crate::app_commands::arrange_in_front(cx),
-            ShellEffect::ToggleLittleSearch => self.toggle_little_search(cx),
+            ShellEffect::ToggleLittleSearch { activation } => {
+                self.toggle_little_search(activation.as_deref(), cx)
+            }
             ShellEffect::TrimMemory => {
                 let state = self.coordinator.store().snapshot();
                 let active_tabs: std::collections::HashSet<_> = state
