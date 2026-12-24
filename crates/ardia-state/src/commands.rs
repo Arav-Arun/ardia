@@ -1,11 +1,15 @@
 use crate::macros::string_enum;
 
+mod availability;
+pub use availability::*;
+
 string_enum!(Command {
     NewTab = "newTab",
     NewWindow = "newWindow",
     NewIncognitoWindow = "newIncognitoWindow",
     NewLittleArdia = "newLittleArdia",
     ToggleOpenLinksInLittleArdia = "toggleOpenLinksInLittleArdia",
+    SearchWithLittleArdia = "searchWithLittleArdia",
     ReopenClosedTab = "reopenClosedTab",
     ReopenClosedWindow = "reopenClosedWindow",
     RestoreClosed = "restoreClosed",
@@ -191,6 +195,7 @@ pub struct CommandSpec {
     pub toggles: Option<&'static str>,
     pub chooses: Option<&'static str>,
     pub variants: &'static [Variant],
+    pub availability: Availability,
 }
 
 const fn spec(command: Command, title: &'static str) -> CommandSpec {
@@ -206,6 +211,7 @@ const fn spec(command: Command, title: &'static str) -> CommandSpec {
         toggles: None,
         chooses: None,
         variants: &[],
+        availability: Availability::of(command),
     }
 }
 
@@ -408,6 +414,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         Command::ToggleOpenLinksInLittleArdia,
         "Open Links from Other Apps in Main Window",
     ),
+    spec(Command::SearchWithLittleArdia, "Search with Little Ardia"),
     spec(Command::ReopenClosedTab, "Reopen Closed Tab")
         .symbol("arrow.uturn.backward")
         .keys(&["⇧⌘T"])
@@ -805,6 +812,12 @@ pub const DESKTOP_KEYS: &[(&str, &[&str])] = &[
     ("forceReload", &["⇧⌘R", "⇧F5"]),
     ("devTools", &["⇧⌘I", "⌥⌘I"]),
     ("emailPageLocation", &[]),
+    ("showHistory", &["⌘H"]),
+    ("viewSource", &["⌘U"]),
+    ("clearBrowsingData", &["⇧⌘⌦"]),
+    ("manageBookmarks", &["⇧⌘O"]),
+    ("findNext", &["⌘G", "F3"]),
+    ("findPrevious", &["⇧⌘G", "⇧F3"]),
     ("jumpToSelection", &[]),
     ("downloads", &["⌘J", "⌥⌘L"]),
     ("javaScriptConsole", &["⇧⌘J", "⌥⌘J"]),
@@ -819,13 +832,12 @@ pub const DESKTOP_KEYS: &[(&str, &[&str])] = &[
     ("moveSplitPaneRight", &["⌥⇧→"]),
     ("moveSplitPaneUp", &["⌥⇧↑"]),
     ("moveSplitPaneDown", &["⌥⇧↓"]),
+    ("moveTabDown", &["⇧⌘⇟"]),
+    ("moveTabUp", &["⇧⌘⇞"]),
     ("tabSwitcher:forward", &["⌘⇥"]),
     ("tabSwitcher:backward", &["⇧⌘⇥"]),
     ("std:quit:", &["⇧⌘Q"]),
     ("std:toggleFullScreen:", &["F11"]),
-    ("std:hide:", &[]),
-    ("std:hideOtherApplications:", &[]),
-    ("std:unhideAllApplications:", &[]),
     ("std:performMiniaturize:", &[]),
     ("std:miniaturizeAll:", &[]),
 ];

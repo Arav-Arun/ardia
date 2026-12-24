@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +31,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -42,6 +43,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ardia.android.theme.MaterialType
 import com.ardia.design.ArdiaSymbols
+import com.ardia.design.Corners
 import com.ardia.settings.CameraAccess
 import com.ardia.settings.CameraAccessCheck
 import com.ardia.settings.QrCameraSession
@@ -86,15 +88,18 @@ fun SyncCodeScanner(sync: AndroidSync, onDone: () -> Unit) {
                     Modifier
                         .align(Alignment.Center)
                         .size(248.dp)
-                        .border(3.dp, Color.White.copy(alpha = 0.9f), RoundedCornerShape(28.dp)),
+                        .border(3.dp, Color.White.copy(alpha = 0.9f), Corners.panel),
                 )
             }
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onDone) {
-                        Icon(ArdiaSymbols.xmark, contentDescription = "Close", tint = Color.White)
+                    IconButton(
+                        onClick = onDone,
+                        modifier = Modifier.semantics { contentDescription = "Close" },
+                    ) {
+                        com.ardia.android.ui.Symbol(ArdiaSymbols.xmark, tint = Color.White)
                     }
-                    Text("Scan the code on your Mac", style = MaterialType.titleMedium, color = Color.White)
+                    Text("Scan the code on your computer", style = MaterialType.titleMedium, color = Color.White)
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     when (access) {

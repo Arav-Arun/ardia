@@ -43,7 +43,7 @@ struct ReaderView: View {
       ScrollView {
         ReaderArticleView(article: article, preferences: preferences, ink: ink)
           .frame(maxWidth: 680)
-          .padding(.horizontal, 20)
+          .padding(.horizontal, Spacing.medium)
           .padding(.top, 62)
           .padding(.bottom, 40)
           .frame(maxWidth: .infinity)
@@ -55,7 +55,7 @@ struct ReaderView: View {
         .foregroundStyle(ink)
         .transition(.opacity)
     case .loading, nil:
-      VStack(spacing: 12) {
+      VStack(spacing: Spacing.small) {
         ProgressView()
         Text(String(localized: "Loading Article…")).foregroundStyle(ink.opacity(0.6))
       }
@@ -85,7 +85,7 @@ struct ReaderView: View {
           .pickerStyle(.inline)
         } label: {
           Image(systemName: "textformat.size")
-            .font(.system(size: 17, weight: .medium))
+            .font(.system(size: TextRole.body.referenceSize, weight: .medium))
             .frame(width: 30, height: 30)
         }
         .buttonStyle(.glass)
@@ -93,12 +93,12 @@ struct ReaderView: View {
         .accessibilityLabel(String(localized: "Text Appearance"))
         Spacer()
         Button(action: done) {
-          Text(String(localized: "Done")).font(.body.weight(.semibold)).padding(.horizontal, 4).frame(minHeight: 30)
+          Text(String(localized: "Done")).textRole(.label).padding(.horizontal, Spacing.hairline).frame(minHeight: 30)
         }
         .buttonStyle(.glass)
         .buttonBorderShape(.capsule)
       }
-      .padding(.horizontal, 16)
+      .padding(.horizontal, Spacing.page)
       .frame(minHeight: 46)
     }
   }
@@ -111,17 +111,17 @@ struct ReaderView: View {
 enum ReaderInk {
   static func background(_ theme: ReaderTheme) -> Color {
     switch theme {
-    case .light: Color(red: 1, green: 1, blue: 1)
-    case .sepia: Color(red: 0xF8 / 255, green: 0xF1 / 255, blue: 0xE3 / 255)
-    case .dark: Color(red: 0x12 / 255, green: 0x12 / 255, blue: 0x14 / 255)
+    case .light: ReaderPalette.lightBackground.color
+    case .sepia: ReaderPalette.sepiaBackground.color
+    case .dark: ReaderPalette.darkBackground.color
     }
   }
 
   static func ink(_ theme: ReaderTheme) -> Color {
     switch theme {
-    case .light: Color(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255)
-    case .sepia: Color(red: 0x4F / 255, green: 0x32 / 255, blue: 0x1C / 255)
-    case .dark: Color(red: 0xE3 / 255, green: 0xE3 / 255, blue: 0xE6 / 255)
+    case .light: ReaderPalette.lightInk.color
+    case .sepia: ReaderPalette.sepiaInk.color
+    case .dark: ReaderPalette.darkInk.color
     }
   }
 }
@@ -131,6 +131,8 @@ struct ReaderArticleView: View {
   let preferences: ReaderPreferences
   let ink: Color
 
+  @State private var images = PageImageFetcher()
+
   private var size: CGFloat { CGFloat(preferences.bodySize) }
   private var design: Font.Design { preferences.serif ? .serif : .default }
 
@@ -138,16 +140,16 @@ struct ReaderArticleView: View {
     VStack(alignment: .leading, spacing: size * 0.9) {
       VStack(alignment: .leading, spacing: 10) {
         if !article.source.isEmpty {
-          Text(article.source).font(.subheadline.weight(.medium)).foregroundStyle(ink.opacity(0.6)).lineLimit(2)
+          Text(article.source).textRole(.supporting).fontWeight(.medium).foregroundStyle(ink.opacity(0.6)).lineLimit(2)
         }
         Text(article.title)
           .font(.system(size: size * 1.55, weight: .bold, design: design))
           .lineSpacing(size * 1.55 * 0.2)
           .foregroundStyle(ink)
           .accessibilityAddTraits(.isHeader)
-        Text(String(localized: "\(article.minutes) min read")).font(.subheadline).foregroundStyle(ink.opacity(0.6))
+        Text(String(localized: "\(article.minutes) min read")).textRole(.supporting).foregroundStyle(ink.opacity(0.6))
       }
-      if let lead = article.leadImage { ReaderImage(url: lead, caption: "", ink: ink) }
+      if let lead = article.leadImage { ReaderImage(url: lead, caption: "", ink: ink, images: images) }
       ForEach(Array(article.blocks.enumerated()), id: \.offset) { _, block in
         blockView(block)
       }
@@ -168,17 +170,17 @@ struct ReaderArticleView: View {
     case .quote(let text):
       bodyText(text).italic().padding(.leading, 14).overlay(alignment: .leading) { Rectangle().fill(ink.opacity(0.25)).frame(width: 3) }
     case .listItem(let text, let ordered):
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
+      HStack(alignment: .firstTextBaseline, spacing: Spacing.tight) {
         Text(ordered ? "–" : "•").foregroundStyle(ink.opacity(0.6))
         bodyText(text)
       }
     case .code(let text):
       ScrollView(.horizontal) {
-        Text(text).font(.system(size: size * 0.8, design: .monospaced)).foregroundStyle(ink).padding(12)
+        Text(text).font(.system(size: size * 0.8, design: .monospaced)).foregroundStyle(ink).padding(Spacing.small)
       }
       .background(ink.opacity(0.06), in: .rect(cornerRadius: 10))
     case .image(let url, let caption):
-      ReaderImage(url: url, caption: caption, ink: ink)
+      ReaderImage(url: url, caption: caption, ink: ink, images: images)
     }
   }
 
@@ -195,19 +197,23 @@ private struct ReaderImage: View {
   let url: URL
   let caption: String
   let ink: Color
+  let images: PageImageFetcher
+
+  @State private var picture: CGImage?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      AsyncImage(url: url) { image in
-        image.resizable().aspectRatio(contentMode: .fit).clipShape(.rect(cornerRadius: 12))
-      } placeholder: {
+      if let picture {
+        Image(decorative: picture, scale: 1).resizable().aspectRatio(contentMode: .fit).clipShape(.rect(cornerRadius: Radius.control))
+      } else {
         Color.clear.frame(height: 0)
       }
       if !caption.isEmpty {
-        Text(caption).font(.footnote).foregroundStyle(ink.opacity(0.6))
+        Text(caption).textRole(.caption).foregroundStyle(ink.opacity(0.6))
       }
     }
     .accessibilityElement(children: .combine)
+    .task(id: url) { picture = await images.picture(at: url, widest: 1600) }
   }
 }
 #endif

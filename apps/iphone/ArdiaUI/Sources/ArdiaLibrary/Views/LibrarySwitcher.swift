@@ -14,7 +14,7 @@ struct LibrarySwitcher: View {
   private nonisolated static let space = "librarySwitcher"
 
   var body: some View {
-    let showsName = LibrarySwitcherFit.showsName(section.title, fontScale: Double(bodySize / LibrarySwitcherFit.nameSize), segments: LibrarySection.allCases.count, budget: Double(budget))
+    let showsName = LibrarySwitcherFit.showsName(section.title, fontScale: Double(bodySize / LibrarySwitcherFit.nameSize), segments: LibrarySwitcherFit.segmentCount, budget: Double(budget))
     HStack(spacing: 0) {
       ForEach(LibrarySection.allCases, id: \.self) { item in
         segment(item, named: showsName && item == section)
@@ -38,17 +38,17 @@ struct LibrarySwitcher: View {
         .font(.system(size: LibrarySwitcherFit.glyph))
       if named {
         Text(item.title)
-          .font(.body.weight(.semibold))
+          .textRole(.label)
           .lineLimit(1)
           .dynamicTypeSize(...DynamicTypeSize.xxLarge)
       }
     }
-    .foregroundStyle(selected ? HierarchicalShapeStyle.primary : .secondary)
+    .foregroundStyle((selected ? SemanticColor.text : .icon).scheme.style)
     .padding(.horizontal, named ? LibrarySwitcherFit.namePadding : 0)
     .frame(minWidth: LibrarySwitcherFit.target, minHeight: LibrarySwitcherFit.target)
     .background {
       if selected {
-        Capsule().fill(.fill.tertiary)
+        Capsule().fill(SemanticColor.rest.scheme.style)
       }
     }
     .contentShape(.rect)

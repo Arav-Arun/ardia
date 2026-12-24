@@ -3,7 +3,7 @@ import CoreGraphics
 nonisolated public struct BarInsets: Hashable, Sendable {
   public static let control: CGFloat = 48
   public static let squareInset: CGFloat = 16
-  public static let concentricGap: CGFloat = 8
+  public static let concentricGap: CGFloat = 12
   public static let homeIndicatorTop: CGFloat = 13
   public static let homeIndicatorGap: CGFloat = 15
   public static let homeIndicatorClearance: CGFloat = homeIndicatorTop + homeIndicatorGap
@@ -44,4 +44,8 @@ nonisolated public struct BarInsets: Hashable, Sendable {
   public var barTopFromBottom: CGFloat { bottom + Self.control }
 
   public func sideInset(safeSide: CGFloat) -> CGFloat { safeSide + edge }
+
+  public func sideInsets(safeLeading: CGFloat, safeTrailing: CGFloat) -> (leading: CGFloat, trailing: CGFloat) {
+    (sideInset(safeSide: safeLeading), sideInset(safeSide: safeTrailing))
+  }
 }

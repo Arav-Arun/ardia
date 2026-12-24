@@ -64,9 +64,9 @@ struct BarPanGesture: UIGestureRecognizerRepresentable {
     switch recognizer.state {
     case .began:
       recognizer.didRecognize = true
-      coordinator.slop = raw
+      coordinator.slop = BarPanGesture.slop(raw)
       onEvent(.began(coordinator.kind))
-      onEvent(.changed(translation: .zero, velocity: velocity))
+      onEvent(.changed(translation: travel(raw, slop: coordinator.slop), velocity: velocity))
     case .changed:
       onEvent(.changed(translation: travel(raw, slop: coordinator.slop), velocity: velocity))
     case .ended:
@@ -76,6 +76,12 @@ struct BarPanGesture: UIGestureRecognizerRepresentable {
     default:
       break
     }
+  }
+
+  static let slopLimit: CGFloat = 12
+
+  static func slop(_ raw: CGPoint) -> CGPoint {
+    CGPoint(x: min(max(raw.x, -slopLimit), slopLimit), y: min(max(raw.y, -slopLimit), slopLimit))
   }
 
   private func travel(_ raw: CGPoint, slop: CGPoint) -> CGSize {

@@ -10,15 +10,20 @@ public struct BrowsingRoot: View {
   @Environment(AppModel.self) private var model
   @Environment(\.colorScheme) private var appScheme
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.mediaPreferences) private var mediaPreferences
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.deckTransition) private var deckTransition
+  @Environment(\.screenSpace) private var screenSpace
 
   private let session: WebSession
+  @State private var liveOwner = UUID()
   @State private var pillTapped = false
   @State private var pager = BarPager()
   @State private var drag = BarDrag()
+  @State private var frozenOrder: [String]?
   @State private var launched = false
+  @State private var pillWidth: CGFloat = 120
 
   public init(session: WebSession = .shared) {
     self.session = session
@@ -32,25 +37,27 @@ public struct BrowsingRoot: View {
       )
       let geometry = BarGeometry(
         screen: screen,
+        hinge: screenSpace.hinge,
         safeLeading: proxy.safeAreaInsets.leading,
         safeTrailing: proxy.safeAreaInsets.trailing,
         safeBottom: proxy.safeAreaInsets.bottom,
         fontScale: Typography.fontScale(for: dynamicTypeSize)
       )
       if let core = model.selectedTab {
-        surface(core: core, geometry: geometry, safeTop: proxy.safeAreaInsets.top)
+        surface(core: core, geometry: geometry, safe: proxy.safeAreaInsets)
           .frame(width: screen.width, height: screen.height)
           .ignoresSafeArea()
       } else {
-        Color(uiColor: .systemBackground).ignoresSafeArea()
+        ColorRoles.canvasSurface.color.ignoresSafeArea()
       }
     }
     .ignoresSafeArea(.keyboard)
-    .onAppear {
-      session.attach(model)
-    }
     .onChange(of: model.tabs, initial: true) { _, tabs in
       session.sync(with: tabs)
+    }
+    .onChange(of: deckTransition?.isArmed == true) { _, armed in
+      guard drag.kind == .deckPull else { return }
+      model.haptics.track(&drag.threshold, armed: armed)
     }
     .onChange(of: reduceMotion, initial: true) { _, reduced in
       pager.reduceMotion = reduced
@@ -62,15 +69,20 @@ public struct BrowsingRoot: View {
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
       session.didReceiveMemoryWarning()
     }
-    .onDisappear { session.parkLive() }
-    .onChange(of: session.mediaTab?.state.media != nil, initial: true) { _, showing in
-      if model.isMiniPlayerShowing != showing { model.isMiniPlayerShowing = showing }
+    .onDisappear { session.parkLive(owner: liveOwner) }
+    .onChange(of: model.swipesByUse) { frozenOrder = nil }
+    .onChange(of: model.shell.surface) { _, surface in
+      if surface != .browsing {
+        frozenOrder = nil
+        session.closePeek()
+      }
     }
     .task { await runLaunchScript() }
   }
 
   @ViewBuilder
-  private func surface(core: CoreTab, geometry: BarGeometry, safeTop: CGFloat) -> some View {
+  private func surface(core: CoreTab, geometry: BarGeometry, safe: EdgeInsets) -> some View {
+    let safeTop = safe.top
     let tab = session.tab(for: core)
     let page = tab.state
     let presentation = BarFoldInput(
@@ -81,14 +93,18 @@ public struct BrowsingRoot: View {
       fullscreen: page.isFullscreen,
       failed: page.failure != nil
     ).presentation
-    let bottomInset = presentation == .hidden ? 0 : geometry.pageBottomSlot
-    let tabs = drag.tabs(for: model.tabs)
-    let line = tabs.line(isPrivate: core.isPrivate)
+    let bottomInset: CGFloat = switch presentation {
+    case .hidden: 0
+    case .folded: geometry.foldedPageBottomSlot
+    case .expanded: geometry.pageBottomSlot
+    }
+    let tabs = drag.tabs(for: model.tabs, byUse: model.swipesByUse)
+    let line = tabs.line(isPrivate: core.isPrivate, frozen: frozenOrder, scope: model.spaceScope, selectedId: core.id)
     let index = line.firstIndex { $0.id == core.id } ?? 0
     let shown = shownTab(line: line, index: index) ?? tab
     ZStack {
-      StageBackdrop(transition: deckTransition)
-      pageStack(tab: tab, line: line, index: index, geometry: geometry, safeTop: safeTop, bottomInset: bottomInset)
+      StageBackdrop(transition: deckTransition, canvas: Color(rgb: SpaceInk.windowTintStops(for: model.spaceLook, dark: page.isPrivate || appScheme == .dark).0))
+      pageStack(tab: tab, line: line, index: index, geometry: geometry, safe: safe, bottomInset: bottomInset)
       ScrollEdgeAnchor(scrollView: tab.webView?.scrollView)
         .frame(width: geometry.row.width, height: geometry.control)
         .position(x: geometry.row.midX, y: geometry.row.midY)
@@ -99,86 +115,80 @@ public struct BrowsingRoot: View {
         geometry: geometry,
         page: shown.state,
         presentation: presentation,
+        pillShift: BarGeometry.pillShift(besideShowing: miniPlayerState(presentation: presentation) == .beside),
         tabCount: line.count,
-        recentTabs: tabs.recentTabs(excluding: core.id),
-        tint: nil,
+        recentTabs: tabs.recentTabs(excluding: core.id, scope: model.spaceScope),
+        tint: SpaceInk.glassTint(for: model.spaceLook, incognito: page.isPrivate),
         lineColor: SpaceInk.loadingLine(for: model.spaceLook, dark: barScheme(shown.state) == .dark, incognito: page.isPrivate),
         hiddenAnchor: model.shell.search?.anchor,
         downloads: session.downloads,
-        actions: actions(tab: tab, core: core, line: line, index: index, geometry: geometry)
+        actions: actions(tab: tab, core: core, line: line, index: index, geometry: geometry),
+        pillWidth: $pillWidth
       )
       .environment(\.colorScheme, barScheme(shown.state))
+      .modifier(PullFade(transition: deckTransition))
       .background {
         Color.clear
           .contentShape(.rect)
           .frame(width: geometry.screen.width, height: geometry.control + BarDrag.bandPadding * 2)
           .position(x: geometry.screen.width / 2, y: geometry.row.midY)
-          .allowsHitTesting(presentation == .expanded)
+          .allowsHitTesting(presentation == .expanded && deckTransition?.bar?.handed != true)
       }
-      .modifier(PullFade(transition: deckTransition))
       .gesture(BarPanGesture(
         intent: { translation in
-          BarGestureRules.intent(translation: translation, pullEnabled: model.shell.search == nil, pagerEnabled: presentation == .expanded)
+          BarGestureRules.intent(
+            translation: translation,
+            pullEnabled: canStartDeckPull(page: page),
+            pagerEnabled: presentation == .expanded && !isDeckAnimating
+          )
         },
         onEvent: { event in barEvent(event, core: core, line: line, index: index, geometry: geometry) }
       ))
-      miniPlayer(geometry: geometry, presentation: presentation, barPage: shown.state)
+      .opacity(page.isZapping ? 0 : 1)
+      .allowsHitTesting(!page.isZapping && !isDeckLanding)
+      .accessibilityHidden(page.isZapping)
+      .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: page.isZapping)
+      DeckRaisedStandIn(geometry: geometry, incognito: page.isPrivate)
+      miniPlayerBeside(geometry: geometry, presentation: presentation, barPage: shown.state)
         .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: miniPlayerState(presentation: presentation))
-      if let offer = page.saveOffer {
-        PasswordSaveBanner(offer: offer) { choice in
-          withAnimation(reduceMotion ? Motion.fade : Motion.depart.animation) { tab.answerSave(offer, save: choice ?? false) }
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .padding(.top, safeTop + 8)
-        .transition(.opacity.combined(with: .offset(y: -18)))
-      }
-      if let summary = page.summary {
-        SummaryStage(
-          phase: summary, title: page.title, host: page.barHost, isPrivate: page.isPrivate,
-          share: { text in TextShare.present(text) },
-          close: { withAnimation(.smooth(duration: 0.45)) { tab.closeSummary() } }
-        )
-        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+      SaveOfferLayer(tab: tab, safeTop: safeTop, sides: geometry.bannerSides)
+      SummaryLayer(tab: tab, safeTop: safeTop)
         .zIndex(5)
-      }
+      ElementZapLayer(tab: tab, geometry: geometry)
+        .zIndex(5)
       PagerCatcher(pager: pager) { event in barEvent(event, core: core, line: line, index: index, geometry: geometry) }
         .zIndex(6)
-    }
-    .animation(.easeOut(duration: 0.22), value: page.saveOffer)
-    .animation(.smooth(duration: 0.5), value: page.summary == nil)
-    .overlay(alignment: .bottom) {
-      if let offer = page.loginOffer {
-        PasswordFillPill(offer: offer, fill: { tab.fill($0) }, dismiss: { tab.dismissLoginOffer() })
-          .padding(.bottom, geometry.screen.height - geometry.row.minY + 10)
-          .transition(.opacity)
+      if let peek = session.peek, peek.sourceID == core.id {
+        peekStage(peek, geometry: geometry, safe: safe, bottomInset: bottomInset)
+          .zIndex(7)
       }
     }
+    .modifier(LoginOfferPill(tab: tab, bottomPadding: geometry.screen.height - geometry.row.minY + 10, sides: loginOfferSides(geometry)))
     .modifier(PageRequestPresenter(page: page))
-    .userActivity(NSUserActivityTypeBrowsingWeb, isActive: HandoffRules.webpage(page.shareableURL, isPrivate: page.isPrivate) != nil) { activity in
-      activity.webpageURL = HandoffRules.webpage(page.shareableURL, isPrivate: page.isPrivate)
-      activity.title = page.title
-      activity.targetContentIdentifier = core.id
-      activity.isEligibleForHandoff = true
-      activity.isEligibleForSearch = false
-      activity.isEligibleForPrediction = false
-      activity.isEligibleForPublicIndexing = false
-    }
+    .modifier(PageHandoff(page: page, tabID: core.id))
     .onChange(of: page.scrollDirection) { _, direction in
       if direction == .down { pillTapped = false }
     }
-    .onChange(of: core.id) {
-      pillTapped = false
-      if drag.committedID != core.id { pager.reset() }
-      drag.committedID = nil
-      session.show(core)
+    .onChange(of: core.id, initial: true) { previous, current in
+      session.attach(model)
+      if previous != current {
+        session.existingTab(previous)?.finishElementZap()
+        pillTapped = false
+        if drag.committedID != current {
+          pager.reset()
+          frozenOrder = nil
+        }
+        drag.committedID = nil
+      }
+      if !isDeckOpening { session.show(core, owner: liveOwner) }
     }
     .onChange(of: PagerSpan(stride: PagerPhysics.stride(width: geometry.screen.width), before: index, after: line.count - 1 - index), initial: true) { _, span in
       pager.configure(stride: span.stride, before: span.before, after: span.after)
     }
-    .task {
-      await Task.yield()
-      if session.liveTabID != model.selectedTab?.id, let selected = model.selectedTab { session.show(selected) }
+    .onChange(of: isDeckOpening) { _, opening in
+      if !opening { showSelectedWhenSettled() }
     }
+    .modifier(MiniPlayerDockReport(page: page, presentation: presentation, dark: barScheme(shown.state) == .dark))
     .onChange(of: presentation, initial: true) { _, presentation in
       model.toastAnchor = presentation == .hidden ? .none : .barTop(fromBottom: presentation == .folded
         ? geometry.screen.height - geometry.pill(width: 0).minY
@@ -186,18 +196,43 @@ public struct BrowsingRoot: View {
     }
   }
 
-  private func pageStack(tab: WebTab, line: [CoreTab], index: Int, geometry: BarGeometry, safeTop: CGFloat, bottomInset: CGFloat) -> some View {
+  private func loginOfferSides(_ geometry: BarGeometry) -> EdgeInsets {
+    guard geometry.strip != nil else { return EdgeInsets() }
+    return EdgeInsets(top: 0, leading: geometry.leadingInset, bottom: 0, trailing: geometry.trailingInset)
+  }
+
+  private func peekStage(_ peek: PagePeek, geometry: BarGeometry, safe: EdgeInsets, bottomInset: CGFloat) -> some View {
+    let region = CGRect(origin: .zero, size: geometry.screen)
+    let displayCorner = geometry.insets.displayCorner?.radius
+    return PeekStage(
+      peek: peek,
+      session: session,
+      region: region,
+      card: PeekMetrics.cardFrame(region: region, insets: safe, margin: PeekMetrics.margin),
+      corner: PeekMetrics.corner(outer: displayCorner, margin: PeekMetrics.margin),
+      tabCorner: displayCorner ?? 0,
+      tabTopInset: safe.top,
+      tabBottomInset: bottomInset
+    )
+    .id(peek.id)
+  }
+
+  private func pageStack(tab: WebTab, line: [CoreTab], index: Int, geometry: BarGeometry, safe: EdgeInsets, bottomInset: CGFloat) -> some View {
     PageStrip(pager: pager, line: line, index: index, corner: geometry.insets.displayCorner?.radius ?? 0) { core, isCurrent in
       let slotTab = isCurrent ? tab : session.existingTab(core.id)
       ZStack {
-        PageSlot(core: core, tab: slotTab, isCurrent: isCurrent, snapshots: session.snapshots, topInset: safeTop, bottomInset: bottomInset)
-        if #unavailable(iOS 26), let slotTab {
-          PageStatusBand(page: slotTab.state, height: safeTop)
+        PageSlot(core: core, tab: slotTab, isCurrent: isCurrent, snapshots: session.snapshots, topInset: safe.top, bottomInset: bottomInset, heldInsets: HeldInsets.whileMoving(deck: deckTransition?.phase, pager: pager, safe: safe))
+        if let slotTab {
+          if #unavailable(iOS 26) {
+            PageStatusBand(page: slotTab.state, height: safe.top)
+          } else if slotTab.state.isNightShadeActive {
+            PageStatusBand(page: slotTab.state, height: safe.top)
+          }
         }
         if isCurrent, let failure = tab.state.failure {
           PageFailureView(failure: failure, isRetrying: tab.state.isRetrying, retry: { tab.reload() }, visitAnyway: { tab.visitDespiteCertificate() })
             .padding(.bottom, bottomInset)
-            .background(Color(uiColor: .systemBackground))
+            .background(ColorRoles.canvasSurface.color)
         }
       }
     }
@@ -207,27 +242,22 @@ public struct BrowsingRoot: View {
   }
 
   @ViewBuilder
-  private func miniPlayer(geometry: BarGeometry, presentation: BarPresentation, barPage: PageState) -> some View {
-    if let playing = session.mediaTab, let media = playing.state.media, presentation != .hidden, model.shell.search == nil {
-      let scheme = playing.isPrivate ? .dark : barScheme(barPage)
-      let fold = presentation == .folded ? 1.0 : 0.0
-      let goTo = { if playing.id != model.selectedTab?.id { model.selectTab(id: playing.id) } else { playing.expandBar() } }
-      MiniPlayer(tab: playing, media: media, geometry: geometry, fold: fold, goToTab: goTo)
-        .environment(\.colorScheme, scheme)
-        .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: fold)
-        .transition(reduceMotion ? .opacity : .asymmetric(insertion: .offset(y: 20).combined(with: .opacity), removal: .opacity))
-      if presentation == .folded {
-        let pill = geometry.pill(width: 0)
-        MiniPlayerBeside(tab: playing, media: media)
-          .environment(\.colorScheme, scheme)
-          .position(x: geometry.row.maxX - 32, y: pill.midY)
-          .transition(.opacity)
-      }
+  private func miniPlayerBeside(geometry: BarGeometry, presentation: BarPresentation, barPage: PageState) -> some View {
+    if let playing = miniPlayerTab, let media = playing.state.media, presentation == .folded {
+      let beside = geometry.beside(pillWidth: pillWidth)
+      MiniPlayerBeside(tab: playing, media: media)
+        .environment(\.colorScheme, playing.isPrivate ? .dark : barScheme(barPage))
+        .position(x: beside.midX, y: beside.midY)
+        .transition(.opacity)
     }
   }
 
+  private var miniPlayerTab: WebTab? {
+    MiniPlayerSource(model: model, preferences: mediaPreferences).audio(in: session)
+  }
+
   private func miniPlayerState(presentation: BarPresentation) -> MiniPlayerState {
-    guard session.mediaTab?.state.media != nil, presentation != .hidden, model.shell.search == nil else { return .hidden }
+    guard miniPlayerTab != nil, presentation != .hidden else { return .hidden }
     return presentation == .folded ? .beside : .card
   }
 
@@ -250,26 +280,67 @@ public struct BrowsingRoot: View {
     line.indices.contains(index + step) ? line[index + step] : nil
   }
 
+  private var isDeckAnimating: Bool {
+    guard let phase = deckTransition?.phase else { return false }
+    switch phase {
+    case .landingInDeck, .openingCard: return true
+    case .idle, .pulling, .returningToPage: return false
+    }
+  }
+
+  private var isDeckOpening: Bool {
+    if case .openingCard = deckTransition?.phase { return true }
+    return false
+  }
+
+  private func showSelectedWhenSettled() {
+    guard !isDeckOpening, model.shell.surface == .browsing, let selected = model.selectedTab else { return }
+    session.show(selected, owner: liveOwner)
+  }
+
+  private var isDeckLanding: Bool {
+    if case .landingInDeck = deckTransition?.phase { return true }
+    return false
+  }
+
+  private func canStartDeckPull(page: PageState) -> Bool {
+    model.shell.search == nil && model.shell.sheet == nil && page.summary == nil && session.peek == nil && !isDeckLanding
+  }
+
   private func barEvent(_ event: BarPanEvent, core: CoreTab, line: [CoreTab], index: Int, geometry: BarGeometry) {
     switch event {
     case .touched:
-      pager.hold()
+      guard !isDeckLanding else { return }
+      if !isDeckAnimating { pager.hold() }
       model.haptics.begin(&drag.threshold)
     case .began(let kind):
+      if drag.kind == .deckPull, kind != .deckPull {
+        deckTransition?.cancelPull()
+        model.haptics.end(&drag.threshold, committed: false)
+      } else if drag.kind == .pager, kind != .pager {
+        settlePager(velocity: 0, line: line, index: index)
+      }
       drag.kind = kind
       switch kind {
       case .pager: pager.begin()
-      case .deckPull: beginPull(core: core, geometry: geometry)
+      case .deckPull:
+        guard !isDeckLanding else {
+          drag.kind = .none
+          return
+        }
+        beginPull(core: core, geometry: geometry)
       case .none: break
       }
-    case .changed(let translation, _):
+    case .changed(let translation, let velocity):
       switch drag.kind {
       case .pager:
         pager.drag(translation.width)
         model.haptics.track(&drag.threshold, armed: pager.isArmed)
       case .deckPull:
-        let travel = max(-translation.height, 0)
+        guard case .pulling = deckTransition?.phase else { return }
+        let travel = DeckPullDecision.travel(finger: -translation.height)
         deckTransition?.updatePull(travel: travel, velocity: 0)
+        deckTransition?.updateDrift(translation.width, velocity: velocity.width)
         let armed = deckTransition?.isArmed ?? DeckPullDecision.isArmed(travel: travel, wasArmed: drag.threshold.isArmed)
         model.haptics.track(&drag.threshold, armed: armed)
       case .none:
@@ -282,9 +353,14 @@ public struct BrowsingRoot: View {
       case .pager:
         settlePager(velocity: velocity.width, line: line, index: index)
       case .deckPull:
-        let travel = max(-translation.height, 0)
+        guard case .pulling = deckTransition?.phase else {
+          model.haptics.end(&drag.threshold, committed: false)
+          return
+        }
+        let travel = DeckPullDecision.travel(finger: -translation.height)
+        deckTransition?.updateDrift(translation.width, velocity: velocity.width)
         let outcome = deckTransition?.endPull(travel: travel, velocity: velocity.height)
-          ?? (DeckPullDecision.lands(travel: travel, velocityY: velocity.height, wasArmed: drag.threshold.isArmed) ? .deck : .page)
+          ?? (DeckPullDecision.lands(travel: travel, velocityY: velocity.height) ? .deck : .page)
         model.haptics.end(&drag.threshold, committed: outcome == .deck)
         if outcome == .deck { model.send(.openDeck) }
       case .none:
@@ -303,11 +379,18 @@ public struct BrowsingRoot: View {
         break
       }
     case .lifted:
-      if pager.isHeld { settlePager(velocity: 0, line: line, index: index) }
+      if drag.kind == .deckPull {
+        drag.kind = .none
+        deckTransition?.cancelPull()
+        model.haptics.end(&drag.threshold, committed: false)
+      } else if pager.isHeld {
+        settlePager(velocity: 0, line: line, index: index)
+      }
     }
   }
 
   private func beginPull(core: CoreTab, geometry: BarGeometry) {
+    session.captureLiveSnapshot(for: core.id)
     deckTransition?.beginPull(
       tabID: core.id,
       pageFrame: CGRect(origin: .zero, size: geometry.screen),
@@ -319,11 +402,28 @@ public struct BrowsingRoot: View {
     let steps = pager.end(velocity: velocity)
     model.haptics.end(&drag.threshold, committed: steps != 0)
     guard steps != 0, let target = neighbour(line: line, index: index, step: steps) else { return }
+    if line.indices.contains(index) { session.captureLiveSnapshot(for: line[index].id) }
+    select(target, keeping: line)
+  }
+
+  private func step(to target: CoreTab, line: [CoreTab]) {
+    pager.reset()
+    select(target, keeping: line)
+  }
+
+  private func select(_ target: CoreTab, keeping line: [CoreTab]) {
     drag.committedID = target.id
     model.selectTab(id: target.id)
+    guard model.selectedTab?.id == target.id else {
+      drag.committedID = nil
+      frozenOrder = nil
+      return
+    }
+    frozenOrder = line.map(\.id)
   }
 
   private func openDeck(core: CoreTab, geometry: BarGeometry) {
+    session.captureLiveSnapshot(for: core.id)
     guard let deckTransition, deckTransition.phase == .idle else {
       model.send(.openDeck)
       return
@@ -336,17 +436,24 @@ public struct BrowsingRoot: View {
   private func actions(tab: WebTab, core: CoreTab, line: [CoreTab], index: Int, geometry: BarGeometry) -> BarActions {
     BarActions(
       openDeck: { openDeck(core: core, geometry: geometry) },
+      newTab: {
+        model.openSearch(SearchSession(anchor: .barPlus, incognito: false))
+      },
+      newIncognitoTab: {
+        model.openSearch(SearchSession(anchor: .barPlus, incognito: true))
+      },
       editAddress: {
+        model.isIncognito = tab.isPrivate
         model.send(.openSearch(SearchSession(anchor: .address, query: tab.state.url?.absoluteString ?? "", incognito: tab.isPrivate)))
       },
-      pageMenu: { model.present(.pageMenu, from: .pageMenu) },
+      pageMenu: { model.send(.present(.pageMenu)) },
       expand: {
         pillTapped = true
         tab.expandBar()
       },
       copyLink: {
         guard let url = tab.state.shareableURL else { return }
-        LinkPasteboard.copy(url, isPrivate: tab.isPrivate)
+        LinkPasteboard.copy(model.core.cleanLink(url), isPrivate: tab.isPrivate)
         model.toasts.show(.copiedLink())
       },
       share: {
@@ -363,8 +470,8 @@ public struct BrowsingRoot: View {
         session.downloads.markFailuresSeen()
         model.present(.library(.downloads), from: .downloads)
       },
-      previousTab: { if let previous = neighbour(line: line, index: index, step: -1) { model.selectTab(id: previous.id) } },
-      nextTab: { if let next = neighbour(line: line, index: index, step: 1) { model.selectTab(id: next.id) } }
+      previousTab: { if let previous = neighbour(line: line, index: index, step: -1) { step(to: previous, line: line) } },
+      nextTab: { if let next = neighbour(line: line, index: index, step: 1) { step(to: next, line: line) } }
     )
   }
 
@@ -404,12 +511,15 @@ private struct DeckPose: ViewModifier {
     let progress = transition?.progress ?? 0
     let moves = pose != nil && !reduceMotion && screen.width > 0
     let frame = moves ? pose?.frame(at: progress) ?? CGRect(origin: .zero, size: screen) : CGRect(origin: .zero, size: screen)
-    let radius = moves ? pose?.corner(at: progress) ?? 0 : 0
+    let scale = moves ? frame.width / screen.width : 1
+    let radius = moves ? (pose?.corner(at: progress) ?? 0) / max(scale, 0.01) : 0
     content
       .clipShape(.rect(cornerRadius: radius, style: .continuous))
-      .scaleEffect(moves ? frame.width / screen.width : 1, anchor: .topLeading)
+      .scaleEffect(scale, anchor: .topLeading)
       .offset(x: frame.minX, y: frame.minY)
       .opacity(pose != nil && reduceMotion ? Double(1 - min(max(progress, 0), 1)) : 1)
+      .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+      .mask { PageUncovered(covers: moves ? transition?.covers ?? [] : []) }
   }
 }
 
@@ -417,16 +527,25 @@ private struct PullFade: ViewModifier {
   let transition: (any DeckTransition)?
 
   func body(content: Content) -> some View {
-    let progress = transition?.phase == .idle ? 0 : transition?.progress ?? 0
-    content.opacity(Double(1 - min(max(progress / 0.35, 0), 1)))
+    content
+      .opacity(opacity)
+      .allowsHitTesting(transition?.bar?.handed != true)
+  }
+
+  private var opacity: Double {
+    guard let transition else { return 1 }
+    if let bar = transition.bar { return bar.handed ? 0 : 1 }
+    guard case .openingCard = transition.phase else { return 1 }
+    return Double(1 - min(max(transition.progress / 0.35, 0), 1))
   }
 }
 
 private struct StageBackdrop: View {
   let transition: (any DeckTransition)?
+  let canvas: Color
 
   var body: some View {
-    Color.black.opacity(transition == nil || transition?.phase == .idle ? 1 : 0)
+    canvas.opacity(transition == nil || transition?.phase == .idle ? 1 : 0)
   }
 }
 
@@ -458,11 +577,13 @@ final class BarDrag {
   var committedID: String?
   private var snapshot: CoreTabsSnapshot?
   private var cached = BarTabs.empty
+  private var cachedByUse = false
 
-  func tabs(for snapshot: CoreTabsSnapshot) -> BarTabs {
-    if snapshot != self.snapshot {
+  func tabs(for snapshot: CoreTabsSnapshot, byUse: Bool) -> BarTabs {
+    if snapshot != self.snapshot || byUse != cachedByUse {
       self.snapshot = snapshot
-      cached = BarTabs(snapshot)
+      cachedByUse = byUse
+      cached = BarTabs(snapshot, byUse: byUse)
     }
     return cached
   }

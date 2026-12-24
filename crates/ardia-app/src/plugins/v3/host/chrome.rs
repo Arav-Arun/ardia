@@ -111,6 +111,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
         .sync_fn("actions", Signature::new().returns("string[]"), |_| {
             use ardia_ui::plugins::hooks;
             let commands = ardia_state::commands::COMMANDS.iter()
+                .filter(|spec| spec.command.refusal().is_none())
                 .map(|spec| spec.command.id())
                 .filter(|id| hooks::supported(id));
             Ok(json!(commands.chain(hooks::GESTURES.iter().copied()).collect::<Vec<_>>()))
@@ -126,7 +127,11 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 if !action_ctx.alive() {
                     return responder.reject(STOPPED);
                 }
-                if !action_ctx.manifest.capabilities.chrome {
+                if !action_ctx
+                    .manifest
+                    .capabilities
+                    .has(super::super::capabilities::Capability::Chrome)
+                {
                     return responder.reject("Action hooks require capabilities.chrome");
                 }
                 let Ok(event) = text_arg(&args, 0, "event") else {
@@ -138,7 +143,16 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                         let replace = match args.get(2) {
                             None => false,
                             Some(Value::String(mode)) if mode == "observe" => false,
-                            Some(Value::String(mode)) if mode == "replace" && action_ctx.manifest.capabilities.ui_overrides && action_ctx.effective.ui_overrides => true,
+                            Some(Value::String(mode))
+                                if mode == "replace"
+                                    && action_ctx
+                                        .manifest
+                                        .capabilities
+                                        .has(super::super::capabilities::Capability::UiOverrides)
+                                    && action_ctx.effective.ui_overrides =>
+                            {
+                                true
+                            }
                             _ => return responder.reject("Expected observe or replace with UI Overrides"),
                         };
                         Some((command.clone(), replace))

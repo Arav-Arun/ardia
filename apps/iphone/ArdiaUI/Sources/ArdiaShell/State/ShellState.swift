@@ -41,6 +41,10 @@ nonisolated public struct ShellState: Hashable, Sendable {
 
   public var isPresenting: Bool { sheet != nil || cover != nil }
 
+  public var isDetour: Bool {
+    search != nil || [cover.map(Presentation.cover), pending].contains { $0 == .cover(.voiceSearch) || $0 == .cover(.browseForMe) }
+  }
+
   public mutating func handle(_ event: ShellEvent) {
     switch event {
     case .tabsChanged(let selectedHasPage):
@@ -91,7 +95,7 @@ nonisolated public struct ShellState: Hashable, Sendable {
 
   private mutating func present(_ presentation: Presentation) {
     if presentation == current { return }
-    guard isPresenting else {
+    guard isPresenting || pending != nil else {
       show(presentation)
       return
     }

@@ -1,6 +1,6 @@
 pub use ardia_browsing_core::adaptive_dark::{
-    MAX_HOST_BYTES, MAX_SITES, SITES_KEY, SiteChoice, ToggleSiteError, covers_url,
-    darkened_background, site_of, valid_site,
+    MAX_HOST_BYTES, MAX_SITES, SITES_KEY, ToggleSiteError, covers_url, darkened_background,
+    site_of, valid_site,
 };
 use ardia_theme::RgbaColor;
 use indexmap::IndexMap;
@@ -9,12 +9,6 @@ use crate::model::PageEngine;
 use crate::settings::SettingsPatch;
 use crate::state::BrowserState;
 use crate::tabs::Tab;
-
-pub fn site_choice(state: &BrowserState, url: &str) -> SiteChoice {
-    ardia_browsing_core::adaptive_dark::site_choice_for(url, |site| {
-        state.settings.adaptive_dark_mode_sites.get(site).copied()
-    })
-}
 
 pub fn chosen_for(state: &BrowserState, url: &str) -> bool {
     ardia_browsing_core::adaptive_dark::chosen_for(url, state.settings.adaptive_dark_mode, |site| {
@@ -64,22 +58,20 @@ pub fn toggle_site_patch(
     state: &BrowserState,
     url: &str,
 ) -> Result<(SettingsPatch, bool), ToggleSiteError> {
-    let site = site_of(url).ok_or(ToggleSiteError::InvalidSite)?;
-    let on = !chosen_for(state, url);
     let settings = &state.settings;
-    if on != settings.adaptive_dark_mode
-        && !settings.adaptive_dark_mode_sites.contains_key(&site)
-        && settings.adaptive_dark_mode_sites.len() >= MAX_SITES
-    {
-        return Err(ToggleSiteError::LimitReached);
-    }
+    let toggle = ardia_browsing_core::adaptive_dark::toggle_site(
+        url,
+        settings.adaptive_dark_mode,
+        settings.adaptive_dark_mode_sites.len(),
+        |site| settings.adaptive_dark_mode_sites.get(site).copied(),
+    )?;
     let sites = sites_with(
         &settings.adaptive_dark_mode_sites,
-        &site,
-        on,
+        &toggle.site,
+        toggle.on,
         settings.adaptive_dark_mode,
     );
-    Ok((SettingsPatch::new().set(SITES_KEY, sites), on))
+    Ok((SettingsPatch::new().set(SITES_KEY, sites), toggle.on))
 }
 
 pub(crate) fn normalize_sites(sites: IndexMap<String, bool>) -> IndexMap<String, bool> {
@@ -277,7 +269,6 @@ mod tests {
     #[test]
     fn a_site_choice_beats_the_default_both_ways() {
         let state = state_with(true, &[("off.example", false), ("on.example", true)]);
-        assert_eq!(site_choice(&state, "https://off.example/"), SiteChoice::Off);
         assert!(!adapts(&state, "https://off.example/x", true));
         let off = state_with(false, &[("on.example", true)]);
         assert!(adapts(&off, "https://on.example/", true));

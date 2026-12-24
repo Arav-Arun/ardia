@@ -84,6 +84,29 @@ pub fn adapts(
     app_dark && covers_url(url) && chosen_for(url, everywhere, lookup)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteToggle {
+    pub site: String,
+    pub on: bool,
+    pub kept: Option<bool>,
+}
+
+pub fn toggle_site(
+    url: &str,
+    everywhere: bool,
+    stored_sites: usize,
+    lookup: impl FnOnce(&str) -> Option<bool>,
+) -> Result<SiteToggle, ToggleSiteError> {
+    let site = site_of(url).ok_or(ToggleSiteError::InvalidSite)?;
+    let stored = lookup(&site);
+    let on = !stored.unwrap_or(everywhere);
+    let kept = (on != everywhere).then_some(on);
+    if kept.is_some() && stored.is_none() && stored_sites >= MAX_SITES {
+        return Err(ToggleSiteError::LimitReached);
+    }
+    Ok(SiteToggle { site, on, kept })
+}
+
 const BACKGROUND_BRIGHTNESS_THRESHOLD: u32 = 205;
 const NEAR_BLACK_GRAY: f32 = 32.0 / 255.0;
 const SURFACE_GRAY: f32 = 18.0 / 255.0;
@@ -166,7 +189,8 @@ fn xyz_to_lab([x, y, z]: [f32; 3]) -> [f32; 3] {
             v / (3.0 * LAB_SIGMA2) + LAB_OFFSET
         }
     };
-    let [fx, fy, fz] = [f(x / D50[0]), f(y / D50[1]), f(z / D50[2])];
+    let [white_x, white_y, white_z] = D50;
+    let [fx, fy, fz] = [f(x / white_x), f(y / white_y), f(z / white_z)];
     [
         (116.0 * fy - 16.0).clamp(0.0, 100.0),
         (500.0 * (fx - fy)).clamp(-128.0, 128.0),
@@ -182,13 +206,14 @@ fn lab_to_xyz([l_raw, a_raw, b_raw]: [f32; 3]) -> [f32; 3] {
             3.0 * LAB_SIGMA2 * (v - LAB_OFFSET)
         }
     };
+    let [white_x, white_y, white_z] = D50;
     let l = (l_raw.clamp(0.0, 100.0) + 16.0) / 116.0;
     let a = a_raw.clamp(-128.0, 128.0);
     let b = b_raw.clamp(-128.0, 128.0);
     [
-        inv(l + a * 0.002) * D50[0],
-        inv(l) * D50[1],
-        inv(l - b * 0.005) * D50[2],
+        inv(l + a * 0.002) * white_x,
+        inv(l) * white_y,
+        inv(l - b * 0.005) * white_z,
     ]
 }
 
@@ -263,5 +288,33 @@ mod tests {
         );
         let dark = RgbaColor::hex(0x000D_1117);
         assert_eq!(darkened_background(dark), dark);
+    }
+
+    #[test]
+    fn toggling_a_site_stores_only_what_differs_from_everywhere() {
+        let url = "https://Docs.Example.com/a";
+        let flipped = toggle_site(url, true, 0, |_| None);
+        assert_eq!(
+            flipped,
+            Ok(SiteToggle {
+                site: "docs.example.com".into(),
+                on: false,
+                kept: Some(false),
+            })
+        );
+        let back = toggle_site(url, true, 1, |_| Some(false));
+        assert_eq!(back.map(|t| (t.on, t.kept)), Ok((true, None)));
+        assert_eq!(
+            toggle_site(url, false, MAX_SITES, |_| None),
+            Err(ToggleSiteError::LimitReached)
+        );
+        assert_eq!(
+            toggle_site(url, false, MAX_SITES, |_| Some(true)).map(|t| t.kept),
+            Ok(None)
+        );
+        assert_eq!(
+            toggle_site("ardia://settings", true, 0, |_| None),
+            Err(ToggleSiteError::InvalidSite)
+        );
     }
 }

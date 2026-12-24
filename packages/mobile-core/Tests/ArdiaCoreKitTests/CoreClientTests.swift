@@ -40,9 +40,16 @@ struct CoreClientTests {
         let opened = try #require(change.opened)
         #expect(change.selectedId == opened.id)
         #expect(client.tabs.snapshot().open.map(\.url) == ["https://example.com/"])
-        #expect(await events.next() == .tabsChanged(revision: change.revision))
+        #expect(await events.next() == .tabsChanged(revision: change.revision, change: nil))
         try await client.close()
         #expect(await events.next() == nil)
+    }
+
+    @Test("Text passed to the core is always valid Unicode")
+    func validUnicode() {
+        let units: [unichar] = [0x61, 0xD83D, 0x62, 0xDE00]
+        let title = NSString(characters: units, length: units.count) as String
+        #expect(cleanTitle(title: title) == "a\u{FFFD}b\u{FFFD}")
     }
 
     @Test("A cancelled task stops a core search")
@@ -122,6 +129,13 @@ struct CoreClientTests {
             canGoForward: false,
             committedMs: now
         ))
+        try await client.close()
+        let reopened = try await CoreClient.open(CoreConfig.standard(
+            dataDirectory: directory.appending(path: "Core", directoryHint: .isDirectory),
+            appGroupDirectory: nil,
+            legacyExpoDatabase: nil,
+            checkIntegrity: true
+        ))
         let options = SuggestOptions(
             limit: 8,
             nowMs: now,
@@ -130,13 +144,13 @@ struct CoreClientTests {
             preventInline: false,
             remote: RemoteSuggestions(queries: [], sites: [])
         )
-        let result = try await client.suggest("swif", options: options)
+        let result = try await reopened.suggest("swif", options: options)
         #expect(result.items.contains { if case .page(_, let url, _, _, _, _, _) = $0 { url == "https://swift.org/" } else { false } })
-        let warm = try #require(client.suggestWarm("swif", options: options))
+        let warm = try #require(reopened.suggestWarm("swif", options: options))
         #expect(warm == result)
-        #expect(try await client.suggest("swif", options: options) == result)
-        try await client.close()
-        #expect(client.suggestWarm("swif", options: options) == nil)
+        #expect(try await reopened.suggest("swif", options: options) == result)
+        try await reopened.close()
+        #expect(reopened.suggestWarm("swif", options: options) == nil)
     }
 }
 
@@ -195,11 +209,11 @@ struct SyncTests {
         let entropy = try syncGenerateEntropy()
         let folder = try syncFolderAt(directory: shared.path(percentEncoded: false))
         let store = try syncStoreAt(directory: local.path(percentEncoded: false))
-        #expect(syncCheckFolder(entropy: entropy, folder: folder) == .noSyncData)
+        #expect(syncCheckFolder(secret: entropy, folder: folder) == .noSyncData)
         let device = try syncNewDeviceId()
         try syncPrepareFresh(store: store, deviceId: device, ghosts: [])
         let started = try await client.startSync(
-            SyncStart(deviceId: device, entropy: entropy, folderIdentity: "file:///shared/", chainSeen: false),
+            SyncStart(deviceId: device, secret: entropy, folderIdentity: "file:///shared/", chainSeen: false),
             folder: folder,
             store: store
         )

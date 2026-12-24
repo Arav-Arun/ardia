@@ -1,4 +1,5 @@
 #if os(iOS)
+  import ArdiaDesign
   import SwiftUI
 
   struct ShareTargetRow<Mark: View>: View {
@@ -10,18 +11,18 @@
     private var markSide: CGFloat { min(side, 44) }
 
     var body: some View {
-      HStack(spacing: 12) {
+      HStack(spacing: Spacing.small) {
         mark
           .font(.system(size: markSide * 0.55, weight: .semibold))
           .foregroundStyle(.tint)
           .frame(width: markSide, height: markSide)
           .accessibilityHidden(true)
         title
-          .foregroundStyle(Color.primary)
+          .foregroundStyle(SemanticColor.text.scheme.style)
         Spacer(minLength: 0)
         if done {
           Image(systemName: "checkmark")
-            .font(.body.weight(.semibold))
+            .textRole(.label)
             .foregroundStyle(.tint)
             .transition(.symbolEffect)
             .accessibilityLabel(Text("Done"))

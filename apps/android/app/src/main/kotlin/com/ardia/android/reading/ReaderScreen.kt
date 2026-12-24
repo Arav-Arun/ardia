@@ -26,14 +26,10 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,17 +58,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.ardia.android.ui.ExpressiveMenu
+import com.ardia.android.ui.MenuItems
 import com.ardia.android.ui.Bar
 import com.ardia.android.ui.BarIconButton
 import com.ardia.android.ui.Symbol
 import com.ardia.browser.ReadableContent
 import com.ardia.design.ArdiaSymbols
+import com.ardia.design.Corners
+import com.ardia.design.Radius
+import com.ardia.design.ReaderPalette
 
 class ReaderInk(val background: Color, val ink: Color, val secondary: Color) {
     companion object {
-        val light = ReaderInk(Color(0xFFFFFFFF), Color(0xFF1C1C1E), Color(0x991C1C1E))
-        val sepia = ReaderInk(Color(0xFFF8F1E3), Color(0xFF4F321C), Color(0x994F321C))
-        val dark = ReaderInk(Color(0xFF121214), Color(0xFFE3E3E6), Color(0x99E3E3E6))
+        val light = ReaderInk(ReaderPalette.lightPage, ReaderPalette.lightInk, ReaderPalette.lightSecondary)
+        val sepia = ReaderInk(ReaderPalette.sepiaPage, ReaderPalette.sepiaInk, ReaderPalette.sepiaSecondary)
+        val dark = ReaderInk(ReaderPalette.darkPage, ReaderPalette.darkInk, ReaderPalette.darkSecondary)
 
         fun of(theme: ReaderTheme): ReaderInk = when (theme) {
             ReaderTheme.Light -> light
@@ -86,7 +87,7 @@ private object ReaderLayout {
     val maxWidth = 680.dp
     val side = 24.dp
     val headerGap = 8.dp
-    val leadRadius = 12.dp
+    val leadRadius = Radius.tile
     const val LINE_HEIGHT = 1.52f
     const val TITLE_SCALE = 1.55f
     const val TITLE_LINE = 1.2f
@@ -161,37 +162,36 @@ private fun AppearanceMenu(reading: Reading, look: ReaderLook, shown: ReaderThem
     var open by remember { mutableStateOf(false) }
     Box {
         BarIconButton(ArdiaSymbols.textformatSize, ReaderWords.appearance, { open = true }, tint = ink.ink)
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        ExpressiveMenu(expanded = open, onDismissRequest = { open = false }) {
             fun pick(action: () -> Unit): () -> Unit = {
                 open = false
                 action()
             }
-            DropdownMenuItem(
+            menuItem(
                 text = { Text(ReaderWords.smaller) },
                 leadingIcon = { Symbol(ArdiaSymbols.textformatSizeSmaller, size = 20.dp) },
                 enabled = !look.isSmallest,
                 onClick = pick { reading.stepReader(larger = false) },
             )
-            DropdownMenuItem(
+            menuItem(
                 text = { Text(ReaderWords.larger) },
                 leadingIcon = { Symbol(ArdiaSymbols.textformatSizeLarger, size = 20.dp) },
                 enabled = !look.isLargest,
                 onClick = pick { reading.stepReader(larger = true) },
             )
-            HorizontalDivider()
-            CheckedItem(ReaderWords.serif, look.serif, pick { reading.chooseReaderSerif(true) })
-            CheckedItem(ReaderWords.sans, !look.serif, pick { reading.chooseReaderSerif(false) })
-            HorizontalDivider()
-            for (option in ReaderTheme.entries) CheckedItem(ReaderWords.theme(option), option == shown, pick { reading.chooseReaderTheme(option) })
+            nextGroup()
+            checkedItem(ReaderWords.serif, look.serif, pick { reading.chooseReaderSerif(true) })
+            checkedItem(ReaderWords.sans, !look.serif, pick { reading.chooseReaderSerif(false) })
+            nextGroup()
+            for (option in ReaderTheme.entries) checkedItem(ReaderWords.theme(option), option == shown, pick { reading.chooseReaderTheme(option) })
         }
     }
 }
 
-@Composable
-private fun CheckedItem(label: String, checked: Boolean, onClick: () -> Unit) {
-    DropdownMenuItem(
+private fun MenuItems.checkedItem(label: String, checked: Boolean, onClick: () -> Unit) {
+    menuItem(
         text = { Text(label) },
-        trailingIcon = { if (checked) Symbol(ArdiaSymbols.checkmark, size = 18.dp) },
+        selected = checked,
         onClick = onClick,
     )
 }
@@ -241,7 +241,7 @@ private fun LeadImage(url: String) {
         bitmap = loaded,
         contentDescription = null,
         contentScale = ContentScale.Crop,
-        modifier = Modifier.padding(top = 8.dp).fillMaxWidth().aspectRatio(aspect).clip(RoundedCornerShape(ReaderLayout.leadRadius)),
+        modifier = Modifier.padding(top = 8.dp).fillMaxWidth().aspectRatio(aspect).clip(Corners.of(ReaderLayout.leadRadius)),
     )
 }
 

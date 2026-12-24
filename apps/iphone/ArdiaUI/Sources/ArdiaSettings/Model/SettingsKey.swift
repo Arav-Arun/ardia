@@ -13,8 +13,11 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
   case nightShade = "browsing.nightShade"
   case swipeNavigation = "browsing.swipeNavigation"
   case appLinks = "browsing.appLinks"
+  case pageBorder = "browsing.pageBorder"
+  case pageCornerRadius = "browsing.pageCornerRadius"
   case searchSuggestions = "browsing.searchSuggestions"
   case searchEngine = "browsing.searchEngine"
+  case autoOpenSearch = "settings.autoOpenKeyboard"
   case collapseBottomBar = "settings.collapseBottomBar"
   case color = "settings.color"
   case customTheme = "settings.customTheme"
@@ -26,6 +29,7 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
   case schemeChoice = "settings.schemeChoice"
   case glassClarity = "settings.glassClarity"
   case keepsPlaying = "media.keepsPlaying"
+  case autoPictureInPicture = "media.autoPictureInPicture"
   case miniPlayer = "media.miniPlayer"
   case miniPlayerEverySpace = "media.miniPlayerEverySpace"
   case mediaSkipSeconds = "media.skipSeconds"
@@ -34,17 +38,23 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
   case blockingTrackers = "blocking.trackers"
   case blockingCookieBanners = "blocking.cookieBanners"
   case pageSummaries = "pageSummaries.enabled"
+  case talkToMe = "talkToMe.enabled"
+  case talkToMeVoice = "talkToMe.voice"
+  case talkToMeSpeed = "talkToMe.speed"
   case telemetrySharing = "telemetry.sharing"
 
   public var defaultValue: SettingsValue {
     switch self {
-    case .autoArchiveInterval: .text(TabArchiveInterval.day.rawValue)
+    case .autoArchiveInterval: .text(TabArchiveInterval.never.rawValue)
     case .deckGrid: .bool(false)
     case .nightShade: .text(NightShadeMode.disabled.rawValue)
     case .swipeNavigation: .text(SwipeNavigation.screenEdges.rawValue)
     case .appLinks: .text(AppLinks.app.rawValue)
+    case .pageBorder: .bool(true)
+    case .pageCornerRadius: .number(16)
     case .searchSuggestions: .bool(true)
     case .searchEngine: .text("google")
+    case .autoOpenSearch: .bool(false)
     case .collapseBottomBar: .bool(true)
     case .color, .customTheme: .unset
     case .presetThemes: .text("{}")
@@ -52,15 +62,18 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
     case .barTint: .text(BarTint.none.rawValue)
     case .tintNewTabMenu: .bool(false)
     case .interfaceStyle: .text(InterfaceStyle.glass.rawValue)
-    case .schemeChoice: .text(SchemeChoice.matchMac.rawValue)
+    case .schemeChoice: .text(SchemeChoice.system.rawValue)
     case .glassClarity: .number(0.5)
-    case .keepsPlaying: .bool(true)
+    case .keepsPlaying, .autoPictureInPicture: .bool(true)
     case .miniPlayer: .bool(true)
     case .miniPlayerEverySpace: .bool(false)
     case .mediaSkipSeconds: .number(15)
     case .clearDataOnExit: .bool(false)
     case .blockingAds, .blockingTrackers, .blockingCookieBanners: .bool(true)
-    case .pageSummaries: .bool(false)
+    case .pageSummaries: .bool(true)
+    case .talkToMe: .bool(false)
+    case .talkToMeVoice: .text("Harper")
+    case .talkToMeSpeed: .number(1)
     case .telemetrySharing: .bool(false)
     }
   }

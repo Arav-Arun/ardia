@@ -12,6 +12,8 @@ use crate::writer::Writer;
 const BUSY_TIMEOUT_MS: u32 = 5_000;
 const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const MAX_IDLE_READERS: usize = 4;
+const PAGE_CACHE_KIB: i64 = 8000;
+const MMAP_BYTES: i64 = 32 * 1024 * 1024;
 pub const DATABASE_FILE: &str = "browser.sqlite";
 const SIDE_FILES: [&str; 3] = ["", "-wal", "-shm"];
 
@@ -21,7 +23,9 @@ fn base_flags() -> OpenFlags {
 
 fn configure(conn: &Connection, read_only: bool) -> StoreResult<()> {
     conn.busy_timeout(std::time::Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -{PAGE_CACHE_KIB}; PRAGMA mmap_size = {MMAP_BYTES};"
+    ))?;
     if read_only {
         conn.execute_batch("PRAGMA query_only = ON")?;
     } else {
@@ -105,6 +109,8 @@ impl Database {
         check: bool,
         on_error: Arc<dyn Fn(&StoreError) + Send + Sync>,
     ) -> StoreResult<Self> {
+        #[cfg(feature = "wait-probe")]
+        crate::wait_probe::waiting_for("the database to open");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -131,6 +137,8 @@ impl Database {
     }
 
     pub fn read<T>(&self, work: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        #[cfg(feature = "wait-probe")]
+        crate::wait_probe::waiting_for("a database read");
         if self.writer.is_closed() {
             return Err(StoreError::Closed);
         }
@@ -170,6 +178,14 @@ impl Database {
             conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(64);")?;
             Ok(())
         })
+    }
+
+    pub fn persist(&self) -> StoreResult<()> {
+        self.writer.flush()?;
+        let mut log = self.path.as_os_str().to_owned();
+        log.push("-wal");
+        fs::OpenOptions::new().write(true).open(log)?.sync_all()?;
+        Ok(())
     }
 
     pub fn close(&self) -> StoreResult<()> {

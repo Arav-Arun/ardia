@@ -1,6 +1,7 @@
 import ArdiaCoreKit
 import ArdiaLibrary
 import ArdiaShell
+import ArdiaWeb
 import Foundation
 
 nonisolated public enum LibraryProblem: Error, Hashable, Sendable {
@@ -108,6 +109,19 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
     return Array(visits.prefix(Self.historyLimit))
   }
 
+  public func recentHistory(limit: Int) async throws -> [HistoryVisit] {
+    guard limit > 0 else { return [] }
+    let client = try await client()
+    do {
+      let visits = try await client.historyPage(before: nil, query: "", limit: UInt32(clamping: min(limit, Int(Self.pageLimit))))
+      return visits.map {
+        HistoryVisit(id: String($0.id), url: $0.url, title: $0.title, host: Self.host($0.url), visitedAt: Date(unixMilliseconds: $0.visitedMs), fromThisDevice: true)
+      }
+    } catch {
+      throw failed(error)
+    }
+  }
+
   public func deleteVisits(ids: [String]) async throws {
     let numbers = ids.compactMap(Int64.init)
     guard !numbers.isEmpty else { return }
@@ -180,6 +194,51 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
     }
   }
 
+  static func entry(_ item: ReadingItem) -> ReadingListEntry {
+    ReadingListEntry(
+      url: item.url, title: item.title, host: host(item.url), addedAt: Date(unixMilliseconds: item.addedMs),
+      readAt: item.readMs.map(Date.init(unixMilliseconds:)))
+  }
+
+  public func readingList(unreadOnly: Bool, limit: Int) async throws -> [ReadingListEntry] {
+    guard limit > 0 else { return [] }
+    let client = try await client()
+    do {
+      return try await client.core.readingList().list(unreadOnly: unreadOnly, limit: UInt32(clamping: limit)).map(Self.entry)
+    } catch {
+      throw failed(error)
+    }
+  }
+
+  @discardableResult
+  public func addToReadingList(url: String, title: String) async throws -> ReadingListEntry {
+    let client = try await client()
+    do {
+      return Self.entry(try await client.core.readingList().add(url: url, title: String(title.prefix(512))))
+    } catch {
+      throw failed(error)
+    }
+  }
+
+  public func markReadingListItem(url: String, read: Bool) async throws {
+    let client = try await client()
+    do {
+      _ = try await client.core.readingList().markRead(url: url, read: read)
+    } catch {
+      throw failed(error)
+    }
+  }
+
+  public func removeFromReadingList(urls: [String]) async throws {
+    guard !urls.isEmpty else { return }
+    let client = try await client()
+    do {
+      _ = try await client.core.readingList().remove(urls: urls)
+    } catch {
+      throw failed(error)
+    }
+  }
+
   static func item(_ record: DownloadRecord, directory: URL?) -> DownloadItem {
     let state: ArdiaLibrary.DownloadState =
       switch record.state {
@@ -195,10 +254,65 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
       fileURL: file.flatMap { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil })
   }
 
+  @MainActor static func privateItems(from downloads: DownloadCenter, showingPrivate: Bool, wallClock: Date = .now) -> [DownloadItem] {
+    guard showingPrivate else { return [] }
+    let uptime = downloads.currentUptime
+    return downloads.items.compactMap { item in
+      guard item.isPrivate else { return nil }
+      let state: ArdiaLibrary.DownloadState
+      let failure: String?
+      switch item.phase {
+      case .running:
+        state = .running
+        failure = nil
+      case .finished:
+        state = .finished
+        failure = nil
+      case .failed(let reason):
+        state = .failed
+        failure = reason == .cancelled ? String(localized: "Cancelled") : reason.detail
+      }
+      let startedAt = wallClock.addingTimeInterval(item.startedAt - uptime)
+      let finishedAt = item.finishedAt.map { wallClock.addingTimeInterval($0 - uptime) }
+      return DownloadItem(
+        id: item.id.uuidString.lowercased(),
+        fileName: shownFileName(name: item.name),
+        mimeType: nil,
+        expectedBytes: item.expected,
+        receivedBytes: item.received,
+        state: state,
+        failure: failure,
+        startedAt: startedAt,
+        finishedAt: finishedAt,
+        fileURL: downloads.finishedFile(for: item.id)
+      )
+    }
+  }
+
+  @MainActor static func removePrivateDownloads(_ ids: [String], showingPrivate: Bool, from downloads: DownloadCenter) -> Set<String> {
+    guard showingPrivate else { return [] }
+    return downloads.removePrivate(ids: ids)
+  }
+
+  @MainActor static func retryPrivateDownload(_ id: String, model: AppModel, downloads: DownloadCenter) -> Bool {
+    guard model.isShowingPrivate,
+      let url = downloads.retryURL(for: id),
+      let validated = try? model.core.validateExternalUrl(url.absoluteString, source: .typed)
+    else { return false }
+    let previous = model.isIncognito
+    model.isIncognito = true
+    guard model.openPage(validated, isPrivate: true) else {
+      model.isIncognito = previous
+      return false
+    }
+    return true
+  }
+
   public func downloads() async throws -> [DownloadItem] {
     let client = try await client()
     do {
-      return try await client.downloads.page(before: nil, limit: Self.pageLimit).map { Self.item($0, directory: downloadsDirectory) }
+      let persisted = try await client.downloads.page(before: nil, limit: Self.pageLimit).map { Self.item($0, directory: downloadsDirectory) }
+      return persisted + actions.privateDownloads()
     } catch {
       throw failed(error)
     }
@@ -206,9 +320,12 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
 
   public func removeDownloads(ids: [String]) async throws {
     guard !ids.isEmpty else { return }
+    let removedPrivate = actions.removePrivateDownloads(ids)
+    let remaining = ids.filter { !removedPrivate.contains($0.lowercased()) }
+    guard !remaining.isEmpty else { return }
     let client = try await client()
     do {
-      _ = try await client.downloads.remove(ids: ids)
+      _ = try await client.downloads.remove(ids: remaining)
     } catch {
       throw failed(error)
     }
@@ -219,6 +336,7 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
   }
 
   public func retryDownload(id: String) async throws {
+    if actions.retryPrivateDownload(id) { return }
     let client = try await client()
     let records = (try? await client.downloads.page(before: nil, limit: Self.pageLimit)) ?? []
     guard let record = records.first(where: { $0.id == id }), let url = URL(string: record.sourceUrl),
@@ -239,19 +357,28 @@ public nonisolated final class LiveLibrarySource: LibrarySource {
 public struct LibraryActions: Sendable {
   public var cancelDownload: @MainActor @Sendable (String) -> Void
   public var retryDownload: @MainActor @Sendable (URL) -> Void
+  public var retryPrivateDownload: @MainActor @Sendable (String) -> Bool
   public var bookmarks: @MainActor @Sendable () -> [ViewBookmark]?
   public var spaces: @MainActor @Sendable () -> SpacesState
+  public var privateDownloads: @MainActor @Sendable () -> [DownloadItem]
+  public var removePrivateDownloads: @MainActor @Sendable ([String]) -> Set<String>
 
   public init(
     cancelDownload: @escaping @MainActor @Sendable (String) -> Void,
     retryDownload: @escaping @MainActor @Sendable (URL) -> Void,
+    retryPrivateDownload: @escaping @MainActor @Sendable (String) -> Bool = { _ in false },
     bookmarks: @escaping @MainActor @Sendable () -> [ViewBookmark]? = { nil },
-    spaces: @escaping @MainActor @Sendable () -> SpacesState
+    spaces: @escaping @MainActor @Sendable () -> SpacesState,
+    privateDownloads: @escaping @MainActor @Sendable () -> [DownloadItem] = { [] },
+    removePrivateDownloads: @escaping @MainActor @Sendable ([String]) -> Set<String> = { _ in [] }
   ) {
     self.cancelDownload = cancelDownload
     self.retryDownload = retryDownload
+    self.retryPrivateDownload = retryPrivateDownload
     self.bookmarks = bookmarks
     self.spaces = spaces
+    self.privateDownloads = privateDownloads
+    self.removePrivateDownloads = removePrivateDownloads
   }
 
   public static let none = LibraryActions(cancelDownload: { _ in }, retryDownload: { _ in }, spaces: { SpacesState(sync: .off) })

@@ -42,21 +42,21 @@ private struct TileButton: View {
           .frame(maxWidth: .infinity, minHeight: 64)
           .overlay {
             Image(systemName: tile.systemImage)
-              .font(.system(size: 26))
-              .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+              .fixedFont(.init(size: 26, weight: .regular))
+              .dynamicTypeSize(.large)
           }
           .clipShape(.rect(cornerRadius: PageMenuLayout.tileCorner, style: .continuous))
         Text(tile.title)
-          .font(.caption.weight(.medium))
-          .foregroundStyle(.secondary)
+          .textRole(.tiny)
           .multilineTextAlignment(.center)
           .lineLimit(unlimited ? nil : 2)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityHidden(true)
       }
+      .foregroundStyle(isEnabled ? SemanticColor.text.color : ColorRoles.tertiaryInk.color)
       .contentShape(.rect)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.ardiaFilled)
     .disabled(!isEnabled)
     .accessibilityLabel(Text(tile.title))
   }

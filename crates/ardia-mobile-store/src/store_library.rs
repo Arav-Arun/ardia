@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use crate::{
-    SettingKey, SettingValue, Store, StoreError, StoreEvent, StoreResult, TabsData, bookmarks,
-    check_id, downloads, history, legacy, outbox, rows, settings,
+    Delta, SettingKey, SettingValue, Store, StoreError, StoreEvent, StoreResult, TabsData,
+    bookmarks, check_id, downloads, history, legacy, outbox, rows, settings,
 };
 
 const MOST_LISTED_CHANGES: usize = 1000;
@@ -254,6 +254,24 @@ impl Store {
         Ok(removed)
     }
 
+    pub fn for_each_shown_page(&self, mut show: impl FnMut(&str, Option<&str>)) -> StoreResult<()> {
+        self.flush()?;
+        self.db.read(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT url, favicon_url FROM tabs \
+                 UNION ALL SELECT DISTINCT url, NULL FROM visits \
+                 UNION ALL SELECT url, NULL FROM bookmarks WHERE url IS NOT NULL \
+                 UNION ALL SELECT url, NULL FROM reading_list",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let icon: Option<String> = row.get(1)?;
+                show(&row.get::<_, String>(0)?, icon.as_deref());
+            }
+            Ok(())
+        })
+    }
+
     pub fn replace_bookmarks(
         &self,
         space_id: Option<String>,
@@ -338,25 +356,33 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: SettingKey, value: &SettingValue) -> StoreResult<()> {
-        let stored = {
+        self.update_setting(key, |_| Ok((Some(value.clone()), ())))
+    }
+
+    pub fn update_setting<T>(
+        &self,
+        key: SettingKey,
+        change: impl FnOnce(&settings::Settings) -> StoreResult<(Option<SettingValue>, T)>,
+    ) -> StoreResult<T> {
+        let out = {
             let mut settings = self.settings.write();
+            let (next, out) = change(&settings)?;
+            let Some(next) = next else {
+                return Ok(out);
+            };
             let before = settings.get(key);
             let was_explicit = settings.is_explicit(key);
-            let stored = settings.set(key, value)?;
+            let stored = settings.set(key, &next)?;
             if settings.get(key) == before && was_explicit == stored.is_some() {
-                None
-            } else {
-                Some(stored)
+                return Ok(out);
             }
+            self.db
+                .writer()
+                .enqueue(move |tx| settings::write_setting(tx, key, stored.as_deref()))?;
+            out
         };
-        let Some(stored) = stored else {
-            return Ok(());
-        };
-        self.db
-            .writer()
-            .enqueue(move |tx| settings::write_setting(tx, key, stored.as_deref()))?;
         self.emit(StoreEvent::SettingsChanged { keys: vec![key] });
-        Ok(())
+        Ok(out)
     }
 
     pub fn outbox_was_applied(&self, id: &str) -> StoreResult<bool> {
@@ -389,10 +415,10 @@ impl Store {
                     rows::open_tabs(conn)?,
                     rows::archived_count(conn)?,
                     rows::received_receipts(conn)?,
-                    settings::Settings::load(conn)?,
+                    settings::load(conn)?,
                 ))
             })?;
-            {
+            let revision = {
                 let mut data = self.tabs.write();
                 let privates = std::mem::take(&mut data.privates);
                 let spaces = data.spaces.clone();
@@ -403,18 +429,22 @@ impl Store {
                 let mut fresh = TabsData::launch(open, archived);
                 fresh.received_keys.extend(received);
                 fresh.privates = privates;
-                fresh.set_spaces(spaces);
                 if selected_private.is_some() {
                     fresh.selected_id = selected_private;
                 }
+                let mut delta = Delta::default();
+                fresh.set_spaces(spaces, now, &mut delta);
                 *data = fresh;
-            }
+                self.persist(&delta)?;
+                self.revision
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1)
+            };
             *self.settings.write() = loaded;
-            let revision = self
-                .revision
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            self.emit(StoreEvent::TabsChanged { revision });
+            self.emit(StoreEvent::TabsChanged {
+                revision,
+                change: None,
+            });
             self.emit(StoreEvent::HistoryChanged {
                 change: history::HistoryChange::Reset,
             });

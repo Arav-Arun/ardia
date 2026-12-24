@@ -36,7 +36,7 @@ public struct ArdiaPressStyle: ButtonStyle {
   }
 
   public func makeBody(configuration: Configuration) -> some View {
-    configuration.label.pressEffect(kind, isPressed: configuration.isPressed, highlighted: highlighted)
+    configuration.label.loadingLabel().pressEffect(kind, isPressed: configuration.isPressed, highlighted: highlighted)
   }
 }
 
@@ -104,7 +104,7 @@ extension ButtonStyle where Self == ArdiaPressStyle {
     .font(.system(size: 18, weight: .medium))
     .frame(width: BarInsets.control, height: BarInsets.control)
     .buttonStyle(.ardiaGlyphOnGlass)
-    .glassEffect(.regular.interactive(), in: .circle)
+    .clarityGlass(.regular.interactive(), in: .circle)
     .padding()
     .background(SpaceGradient(look: .defaultLook, incognito: false, dark: false))
 }

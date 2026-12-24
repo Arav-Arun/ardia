@@ -13,6 +13,7 @@ let strict: [SwiftSetting] = [
 
 let features = [
   "ArdiaBrowsing",
+  "ArdiaDuo",
   "ArdiaWeb",
   "ArdiaSearch",
   "ArdiaStart",
@@ -27,10 +28,11 @@ let phonon: Target.Dependency = .product(name: "ptts", package: "xn-ptts")
 
 let featureDependencies: [String: [Target.Dependency]] = [
   "ArdiaBrowsing": ["ArdiaWeb"],
+  "ArdiaDuo": ["ArdiaWeb"],
   "ArdiaWeb": ["ArdiaSystem", phonon],
 ]
 
-let packageProducts: [Product] = (["ArdiaDesign", "ArdiaShell", "ArdiaSystem", "ArdiaIntegration"] + features).map { .library(name: $0, targets: [$0]) }
+let packageProducts: [Product] = (["ArdiaDesign", "ArdiaShell", "ArdiaSystem", "ArdiaIntegration", "ArdiaTestSupport"] + features).map { .library(name: $0, targets: [$0]) }
 
 let coreTargets: [Target] = [
   .target(name: "ArdiaDesign", swiftSettings: strict),
@@ -39,22 +41,28 @@ let coreTargets: [Target] = [
   .target(name: "ArdiaIntegration", dependencies: ["ArdiaDesign", "ArdiaShell", "ArdiaSystem"], swiftSettings: strict),
 ]
 
+let featureResources: [String: [Resource]] = [
+  "ArdiaSettings": [.process("Resources")],
+]
+
 let featureTargets: [Target] = features.map {
-  .target(name: $0, dependencies: ["ArdiaDesign", "ArdiaShell"] + featureDependencies[$0, default: []], swiftSettings: strict)
+  .target(name: $0, dependencies: ["ArdiaDesign", "ArdiaShell"] + featureDependencies[$0, default: []], resources: featureResources[$0], swiftSettings: strict)
 }
 
 let testTargets: [Target] = [
-  .testTarget(name: "ArdiaDesignTests", dependencies: ["ArdiaDesign"], swiftSettings: strict),
-  .testTarget(name: "ArdiaShellTests", dependencies: ["ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
+  .target(name: "ArdiaTestSupport", path: "Tests/ArdiaTestSupport", swiftSettings: strict),
+  .testTarget(name: "ArdiaDesignTests", dependencies: ["ArdiaDesign", "ArdiaTestSupport"], swiftSettings: strict),
+  .testTarget(name: "ArdiaShellTests", dependencies: ["ArdiaShell", "ArdiaDesign", "ArdiaTestSupport"], swiftSettings: strict),
   .testTarget(name: "ArdiaDeckTests", dependencies: ["ArdiaDeck", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaLibraryTests", dependencies: ["ArdiaLibrary", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaSearchTests", dependencies: ["ArdiaSearch", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaStartTests", dependencies: ["ArdiaStart", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaPageMenuTests", dependencies: ["ArdiaPageMenu", "ArdiaShell"], swiftSettings: strict),
-  .testTarget(name: "ArdiaSettingsTests", dependencies: ["ArdiaSettings", "ArdiaShell"], swiftSettings: strict),
+  .testTarget(name: "ArdiaSettingsTests", dependencies: ["ArdiaSettings", "ArdiaShell", "ArdiaTestSupport"], swiftSettings: strict),
   .testTarget(name: "ArdiaOnboardingTests", dependencies: ["ArdiaOnboarding", "ArdiaShell"], swiftSettings: strict),
-  .testTarget(name: "ArdiaSystemTests", dependencies: ["ArdiaSystem", "ArdiaIntegration", "ArdiaShell"], swiftSettings: strict),
-  .testTarget(name: "ArdiaWebTests", dependencies: ["ArdiaWeb", "ArdiaShell"], swiftSettings: strict),
+  .testTarget(name: "ArdiaSystemTests", dependencies: ["ArdiaSystem", "ArdiaIntegration", "ArdiaShell", "ArdiaTestSupport"], swiftSettings: strict),
+  .testTarget(name: "ArdiaWebTests", dependencies: ["ArdiaWeb", "ArdiaShell", "ArdiaTestSupport"], swiftSettings: strict),
+  .testTarget(name: "ArdiaDuoTests", dependencies: ["ArdiaDuo", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaBrowsingTests", dependencies: ["ArdiaBrowsing", "ArdiaWeb", "ArdiaDesign"], swiftSettings: strict),
 ]
 

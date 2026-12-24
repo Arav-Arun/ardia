@@ -2,14 +2,17 @@ use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageUpdate {
+    pub new_tab_home: Option<Option<crate::new_tab_home::NewTabHome>>,
     pub url: Option<String>,
     pub title: Option<String>,
     pub favicon: Option<Option<String>>,
+    pub favicon_navigation: Option<u64>,
     pub loading: Option<bool>,
     pub progress: Option<f32>,
     pub can_go_back: Option<bool>,
     pub can_go_forward: Option<bool>,
     pub audible: Option<bool>,
+    pub in_use: Option<crate::tab_use::TabUse>,
     pub discarded: Option<bool>,
     pub theme_color: Option<Option<RgbaColor>>,
     pub icon_theme: Option<Option<IconTheme>>,
@@ -24,17 +27,11 @@ pub struct PageUpdate {
 mod group_patch;
 pub use group_patch::GroupPatch;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ProfilePatch {
-    pub name: Option<String>,
-    pub color: Option<ProfileColor>,
-    pub icon: Option<Option<String>>,
-    pub theme: Option<Option<Arc<ProfileTheme>>>,
-    pub pinned_collapsed: Option<bool>,
-    pub share_top_apps: Option<bool>,
-    pub sync_tabs: Option<bool>,
-    pub password_manager: Option<Option<String>>,
-}
+mod group_place;
+pub use group_place::GroupPlace;
+
+mod profile_patch;
+pub use profile_patch::ProfilePatch;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewTab {
@@ -45,6 +42,7 @@ pub struct NewTab {
     pub index: Option<usize>,
     pub after: Option<TabId>,
     pub pin: Option<TabPin>,
+    pub group: Option<GroupId>,
     pub pinned_url: Option<String>,
     pub snapshot: Option<Box<TabSnapshot>>,
     pub require_profile: Option<ProfileId>,
@@ -60,13 +58,6 @@ pub enum ProfileLane {
     Tile,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupPlace {
-    pub before: Option<TabId>,
-    pub pinned: bool,
-    pub parent: Option<GroupId>,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     OpenWindow {
@@ -74,6 +65,11 @@ pub enum Action {
         profile: Option<ProfileId>,
         url: Option<String>,
         frame: Option<Frame>,
+    },
+    OpenBackgroundWindow {
+        kind: WindowKind,
+        profile: ProfileId,
+        url: String,
     },
     CloseWindow {
         window: WindowId,
@@ -103,6 +99,9 @@ pub enum Action {
     SetSidebarPeeking {
         window: WindowId,
         peeking: bool,
+    },
+    SetLastTabKeepsWindow {
+        keeps: bool,
     },
     SetTabLayout {
         window: Option<WindowId>,
@@ -378,6 +377,10 @@ pub enum Action {
         side: SplitSide,
         url: Option<String>,
     },
+    SplitBeside {
+        tab: TabId,
+        side: SplitSide,
+    },
     RemoveFromSplit {
         tab: TabId,
     },
@@ -519,6 +522,10 @@ pub enum Action {
         patch: SettingsPatch,
         from_sync: bool,
     },
+    ApplySyncedSettings {
+        patch: SettingsPatch,
+        choice_revisions: Vec<(String, u64)>,
+    },
     InferSettings {
         patch: SettingsPatch,
     },
@@ -575,6 +582,10 @@ pub enum Action {
     RemoveDownload {
         id: String,
     },
+    NoteEngineDownloadsListed(crate::downloads::EngineListing),
+    ForgetEngineRemovals {
+        ids: Vec<String>,
+    },
     ClearDownloads {
         window: Option<WindowId>,
     },
@@ -595,6 +606,10 @@ pub enum Action {
         url: String,
     },
     RemoveHistoryPages {
+        profile: ProfileId,
+        urls: Vec<String>,
+    },
+    DropHistoryPages {
         profile: ProfileId,
         urls: Vec<String>,
     },

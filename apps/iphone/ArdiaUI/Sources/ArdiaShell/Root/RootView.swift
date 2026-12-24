@@ -15,6 +15,7 @@ public struct RootView: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.deckTransition) private var deckTransition
+  @Environment(\.colorScheme) private var colorScheme
   @State private var restored = false
   @State private var container = ContainerGeometry(screen: .zero, insets: EdgeInsets())
 
@@ -23,19 +24,29 @@ public struct RootView: View {
     self.features = features
   }
 
+  private var profileTint: Color? {
+    guard !model.spaceLook.isNeutral else { return nil }
+    let dark = model.preferredDark ?? (colorScheme == .dark)
+    return RGBA(SpaceInk.accent(for: model.spaceLook, dark: dark).ink).color
+  }
+
   public var body: some View {
     ZStack {
       if !model.shell.isOnboarding {
         surface
           .zIndex(0)
       }
+      if !model.shell.isOnboarding {
+        features.miniPlayer()
+          .zIndex(0.5)
+      }
       if model.shell.search != nil && !model.shell.isOnboarding {
         features.search()
-          .transition(.identity)
+          .transition(.asymmetric(insertion: .identity, removal: .opacity))
           .zIndex(1)
       }
       toastLayer
-        .zIndex(2)
+        .zIndex(4)
       if model.shell.isOnboarding {
         features.onboarding()
           .transition(.opacity)
@@ -43,7 +54,8 @@ public struct RootView: View {
       }
     }
     .animation(isDeckMoving ? nil : Motion.fade, value: model.shell.surface)
-    .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: model.shell.search != nil)
+    .animation(Motion.fade, value: model.holdsStartForHydration)
+    .animation(model.shell.search == nil ? Motion.fade : Motion.snap.animation(reduceMotion: reduceMotion), value: model.shell.search != nil)
     .overlayPreferenceValue(SearchAnchorPreferenceKey.self) { sources in
       GeometryReader { proxy in
         let resolved = sources.mapValues { $0.resolved(in: proxy) }
@@ -57,24 +69,29 @@ public struct RootView: View {
       .accessibilityHidden(true)
     }
     .privacyCover(model)
+    .tint(profileTint)
     .environment(model)
     .environment(\.haptics, model.haptics)
     .environment(\.searchMorphNamespace, searchMorph)
     .environment(\.presentationNamespace, presentationMorph)
-    .sheet(item: sheetBinding, onDismiss: { model.send(.sheetDismissed) }) { route in
+    .sheet(item: sheetBinding, onDismiss: { model.send(.sheetDismissed, by: .app) }) { route in
       features.sheet(route)
         .modifier(ZoomFromSource(source: model.presentationSource(for: .sheet(route)), namespace: presentationMorph))
         .privacyCover(model)
+        .tint(profileTint)
         .environment(model)
         .environment(\.haptics, model.haptics)
+        .preferredColorScheme(model.preferredDark.map { $0 ? .dark : .light })
     }
     #if os(iOS)
-    .fullScreenCover(item: coverBinding, onDismiss: { model.send(.coverDismissed) }) { route in
+    .fullScreenCover(item: coverBinding, onDismiss: { model.send(.coverDismissed, by: .app) }) { route in
       features.cover(route)
         .modifier(ZoomFromSource(source: model.presentationSource(for: .cover(route)), namespace: presentationMorph))
         .privacyCover(model)
+        .tint(profileTint)
         .environment(model)
         .environment(\.haptics, model.haptics)
+        .preferredColorScheme(model.preferredDark.map { $0 ? .dark : .light })
     }
     #endif
     .onOpenURL { url in model.receive(url: url) }
@@ -84,6 +101,7 @@ public struct RootView: View {
       if restored { storedShell = restoration.encoded() }
     }
     #if canImport(UIKit)
+    .background { PersonWatch(model: model) }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
       model.didReceiveMemoryWarning()
     }
@@ -91,13 +109,21 @@ public struct RootView: View {
       model.protectedDataWillBecomeUnavailable()
     }
     #endif
-    .task {
-      if !restored {
-        model.restore(ShellRestoration.decode(storedShell))
-        restored = true
-      }
-      await model.listen()
+    .onAppear {
+      guard !restored else { return }
+      model.restore(ShellRestoration.decode(storedShell))
+      restored = true
+      model.handle(.resync)
     }
+    .task { await model.listen() }
+    .task { await releaseHydrationHold() }
+  }
+
+  private func releaseHydrationHold() async {
+    guard model.awaitingHydration else { return }
+    try? await Task.sleep(for: AppModel.hydrationWait)
+    guard !Task.isCancelled else { return }
+    model.stopAwaitingHydration()
   }
 
   private var isDeckMoving: Bool {
@@ -110,8 +136,15 @@ public struct RootView: View {
     let layered = isDeckMoving && current != .start
     return ZStack {
       if current == .start {
-        features.start()
-          .transition(.opacity)
+        if model.holdsStartForHydration {
+          SpaceGradient(look: model.spaceLook, incognito: model.isIncognito, dark: colorScheme == .dark)
+            .ignoresSafeArea()
+            .accessibilityHidden(true)
+            .transition(.opacity)
+        } else {
+          features.start()
+            .transition(.opacity)
+        }
       }
       if current == .deck || layered {
         features.deck()
@@ -119,6 +152,7 @@ public struct RootView: View {
       }
       if current == .browsing || layered {
         features.browsing()
+          .allowsHitTesting(current != .deck)
           .transition(.opacity)
       }
     }

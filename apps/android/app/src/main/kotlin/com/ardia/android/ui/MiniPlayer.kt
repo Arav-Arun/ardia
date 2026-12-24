@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
@@ -67,6 +67,8 @@ import com.ardia.android.media.holds
 import com.ardia.android.theme.MaterialType
 import com.ardia.browser.PageMediaSessionItem
 import com.ardia.design.ArdiaSymbols
+import com.ardia.design.Corners
+import com.ardia.design.Radius
 import com.ardia.mobile.SettingKey
 import com.ardia.mobile.SettingValue
 import com.ardia.mobile.Tab
@@ -86,6 +88,7 @@ private object MiniPlayerSize {
     val besideGap = 8.dp
     val besideArt = 22.dp
     val besideArtRadius = 6.dp
+    val besideRadius = 11.dp
     val besideButton = 30.dp
     val besideGlyph = 14.dp
     val glyph = 22.dp
@@ -180,7 +183,8 @@ private fun MiniPlayerCard(browser: Browser, media: PageMediaSessionItem, skipSe
         modifier = Modifier.fillMaxWidth().height(MiniPlayerSize.height),
         shape = CircleShape,
         color = scheme.surfaceContainer,
-        shadowElevation = 3.dp,
+        shadowElevation = liftOf(2.dp),
+        border = flatEdge(),
     ) {
         BoxWithConstraints {
             val lead = MiniPlayerSize.inset + MiniPlayerSize.art + 10.dp + MiniPlayerSize.titleRoom * fontScale + 4.dp + 6.dp
@@ -207,7 +211,7 @@ private fun MiniPlayerCard(browser: Browser, media: PageMediaSessionItem, skipSe
                         },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Artwork(media, tab, MiniPlayerSize.art, RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = MiniPlayerSize.artRadius, bottomEnd = MiniPlayerSize.artRadius))
+                    Artwork(media, tab, MiniPlayerSize.art, Corners.leading(Radius.card, MiniPlayerSize.artRadius))
                     Column(Modifier.weight(1f).padding(start = 10.dp, end = 4.dp)) {
                         Text(lines.title, style = MaterialType.titleSmall, fontWeight = FontWeight.SemiBold, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (lines.detail.isNotEmpty()) Text(lines.detail, style = MaterialType.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -241,7 +245,8 @@ fun MiniPlayerBeside(browser: Browser, view: MiniPlayerView, visible: Boolean) {
                 modifier = Modifier.width(MiniPlayerSize.besideWidth).height(Bar.pillHeight),
                 shape = CircleShape,
                 color = scheme.surfaceContainer,
-                shadowElevation = 3.dp,
+                shadowElevation = liftOf(2.dp),
+                border = flatEdge(),
             ) {
                 Row(Modifier.fillMaxHeight().padding(start = (Bar.pillHeight - MiniPlayerSize.besideArt) / 2, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
@@ -252,7 +257,7 @@ fun MiniPlayerBeside(browser: Browser, view: MiniPlayerView, visible: Boolean) {
                             .padding(end = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Artwork(media, tab, MiniPlayerSize.besideArt, RoundedCornerShape(topStart = 11.dp, bottomStart = 11.dp, topEnd = MiniPlayerSize.besideArtRadius, bottomEnd = MiniPlayerSize.besideArtRadius))
+                        Artwork(media, tab, MiniPlayerSize.besideArt, Corners.leading(MiniPlayerSize.besideRadius, MiniPlayerSize.besideArtRadius))
                     }
                     ControlButton(
                         if (media.playing) ArdiaSymbols.pauseFill else ArdiaSymbols.playFill,
@@ -267,18 +272,19 @@ fun MiniPlayerBeside(browser: Browser, view: MiniPlayerView, visible: Boolean) {
 }
 
 @Composable
-private fun Artwork(media: PageMediaSessionItem, tab: Tab?, size: Dp, shape: RoundedCornerShape) {
+private fun Artwork(media: PageMediaSessionItem, tab: Tab?, size: Dp, shape: Shape) {
     val scheme = MaterialTheme.colorScheme
     val art = MiniPlayerRules.artwork(media)
-    var image by remember(art) { mutableStateOf<ImageBitmap?>(art?.let(FaviconCache::cached)) }
+    val isPrivate = media.isPrivate || tab?.isPrivate != false
     val longestSide = with(LocalDensity.current) { size.roundToPx() * 2 }
-    LaunchedEffect(art) { if (art != null && image == null) image = FaviconCache.load(art, longestSide) }
+    var image by remember(art, longestSide, isPrivate) { mutableStateOf<ImageBitmap?>(art?.let { FaviconCache.cachedArtwork(it, longestSide, isPrivate) }) }
+    LaunchedEffect(art, longestSide, isPrivate) { if (art != null && image == null) image = FaviconCache.loadArtwork(art, longestSide, isPrivate) }
     Box(Modifier.size(size).clip(shape).background(scheme.onSurface.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
         val shown = image
         if (shown != null) {
             Image(shown, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(size))
         } else {
-            Favicon(tab?.faviconUrl, tab?.url, size * 0.55f)
+            Favicon(tab?.faviconUrl, tab?.url, size * 0.55f, isPrivate = isPrivate)
         }
     }
 }

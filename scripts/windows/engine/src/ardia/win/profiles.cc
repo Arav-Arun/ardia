@@ -8,6 +8,7 @@
 #include "ardia/desktop/ac_desktop_profile_ops.h"
 #include "base/functional/bind.h"
 #include "ardia/win/private_sessions.h"
+#include "chrome/browser/ardia/ac_profile_deletion.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
@@ -118,11 +119,52 @@ base::FilePath ProfilePath(const ProfileName& name) {
 void WithProfile(std::string_view name,
                  base::OnceCallback<void(Profile*)> callback,
                  std::string_view empty_original) {
+  ResolveProfile(name, true, std::move(callback), empty_original);
+}
+
+void ResolveProfile(std::string_view name,
+                    bool create_otr_if_needed,
+                    base::OnceCallback<void(Profile*)> callback,
+                    std::string_view empty_original) {
   const std::string normalized = NormalizedName(name, empty_original);
   PrivateSessions::Get();
-  ardia::desktop::WithDesktopProfile(
-      normalized, std::move(callback),
+  ardia::desktop::ResolveDesktopProfile(
+      normalized, create_otr_if_needed, std::move(callback),
       base::BindRepeating(&ProfileDirectory), std::string(name));
+}
+
+Profile* FindLoadedProfile(std::string_view name,
+                           std::string_view empty_original) {
+  ProfileManager* manager =
+      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!manager) {
+    return nullptr;
+  }
+  const std::string normalized = NormalizedName(name, empty_original);
+  const std::optional<ardia::desktop::ParsedDesktopProfile> parsed =
+      ardia::desktop::ParseDesktopProfile(
+          normalized, base::BindRepeating(&ProfileDirectory));
+  if (!parsed) {
+    return nullptr;
+  }
+  const base::FilePath path =
+      ardia::desktop::DesktopProfilePath(manager, *parsed);
+  Profile* loaded = manager->GetProfileByPath(path);
+  if (!loaded || loaded->ShutdownStarted() ||
+      ardia::IsProfileDeletionPending(path)) {
+    return nullptr;
+  }
+  if (!parsed->off_the_record) {
+    return loaded;
+  }
+  if (PrivateSessions::Get()->IsReleased(name)) {
+    return nullptr;
+  }
+  Profile* otr = loaded->GetPrimaryOTRProfile(false);
+  if (!otr || otr->ShutdownStarted() || PrivateSessions::Get()->IsEnding(otr)) {
+    return nullptr;
+  }
+  return otr;
 }
 
 std::string NameOfProfile(Profile* profile) {
@@ -137,6 +179,17 @@ std::string NameOfProfilePath(const base::FilePath& path) {
 
 ardia::desktop::ProfileDirectoryFn ProfileDirectoryMapping() {
   return base::BindRepeating(&ProfileDirectory);
+}
+
+std::optional<std::string> DirectoryOfAppFolder(std::string_view folder) {
+  constexpr std::string_view kAppPrefix = "Profile ";
+  return folder.starts_with(kAppPrefix)
+             ? ProfileDirectory(folder.substr(kAppPrefix.size()))
+             : std::nullopt;
+}
+
+ardia::desktop::ProfileDisplayNameFn ProfileDisplayNames() {
+  return base::BindRepeating(&DecodedProfileDirectory);
 }
 
 }

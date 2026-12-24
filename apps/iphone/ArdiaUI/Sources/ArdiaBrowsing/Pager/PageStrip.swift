@@ -10,13 +10,13 @@ struct PageStrip<Slot: View>: View {
   let index: Int
   let corner: CGFloat
   @ViewBuilder let slot: (CoreTab, Bool) -> Slot
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     ZStack {
       ForEach(slots, id: \.tab.id) { entry in
         slot(entry.tab, entry.step == 0)
-          .modifier(StripPlacement(pager: pager, step: entry.step, corner: corner))
-          .zIndex(entry.step == 0 ? 1 : 0)
+          .modifier(StripPlacement(pager: pager, step: entry.step, corner: corner, reduceMotion: reduceMotion))
       }
     }
   }
@@ -36,15 +36,32 @@ struct PageStrip<Slot: View>: View {
 }
 
 private struct StripPlacement: ViewModifier {
+  static let edgeShadow: CGFloat = 0.26
+  static let edgeShadowRadius: CGFloat = 18
+
   let pager: BarPager
   let step: Int
   let corner: CGFloat
+  let reduceMotion: Bool
 
   func body(content: Content) -> some View {
     let moving = pager.isMoving || pager.isHeld
+    let pose = PagerPose.pose(
+      step: step, origin: moving ? pager.origin : 0, offset: pager.value, stride: pager.stride,
+      before: pager.before, after: pager.after, reduceMotion: reduceMotion
+    )
+    let shape = RoundedRectangle(cornerRadius: moving ? corner : 0, style: .continuous)
     content
-      .clipShape(.rect(cornerRadius: moving ? corner : 0, style: .continuous))
-      .offset(x: pager.value + CGFloat(step) * pager.stride)
+      .overlay { Color.black.opacity(pose.dim).allowsHitTesting(false) }
+      .clipShape(shape)
+      .background {
+        if pose.shadow > 0 {
+          shape.fill(.black).shadow(color: .black.opacity(Self.edgeShadow * pose.shadow), radius: Self.edgeShadowRadius)
+        }
+      }
+      .scaleEffect(pose.scale)
+      .offset(x: pose.x)
+      .zIndex(pose.onTop ? 1 : 0)
       .allowsHitTesting(!moving && step == 0)
       .accessibilityHidden(step != 0)
   }
@@ -57,24 +74,34 @@ struct PageSlot: View {
   let snapshots: any TabSnapshotProviding
   let topInset: CGFloat
   let bottomInset: CGFloat
+  let heldInsets: EdgeInsets?
 
   var body: some View {
     let painted = tab?.state.hasPainted ?? false
+    let snapshot = painted && tab?.state.isOnScreen == true ? nil : snapshots.snapshot(for: core.id)
     ZStack {
       if let tab, tab.webView != nil {
-        WebPageView(tab: tab, topInset: topInset, bottomInset: bottomInset)
+        WebPageView(tab: tab, topInset: topInset, bottomInset: bottomInset, heldInsets: heldInsets)
           .id(tab.state.isLoaded ? "loaded" : "unloaded")
+          .allowsHitTesting(snapshot == nil)
+          .accessibilityHidden(snapshot != nil)
       }
-      if !painted {
+      if tab?.state.isFloatingVideo == true {
+        SnapshotFace(core: core, image: snapshots.snapshot(for: core.id))
+      } else if !painted {
         if isCurrent, let tab {
-          PagePlaceholder(page: tab.state, snapshot: snapshots.snapshot(for: core.id))
-            .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(Motion.fade)))
+          PagePlaceholder(page: tab.state, snapshot: snapshot)
+            .transition(snapshot == nil
+              ? AnyTransition.asymmetric(insertion: .identity, removal: .opacity.animation(Motion.fade))
+              : .identity)
         } else {
-          SnapshotFace(core: core, image: snapshots.snapshot(for: core.id))
+          SnapshotFace(core: core, image: snapshot)
         }
-      } else if tab?.state.isOnScreen == false, let image = snapshots.snapshot(for: core.id) {
-        SnapshotFace(core: core, image: image)
-          .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(Motion.fade)))
+      } else if tab?.state.isOnScreen == false {
+        if !isCurrent || snapshot != nil {
+          SnapshotFace(core: core, image: snapshot)
+            .transition(.identity)
+        }
       }
     }
   }
@@ -86,13 +113,12 @@ private struct SnapshotFace: View {
 
   var body: some View {
     ZStack {
-      Color(uiColor: .systemBackground)
+      ColorRoles.canvasSurface.color
       if let image {
         image.resizable().aspectRatio(contentMode: .fill).frame(maxHeight: .infinity, alignment: .top)
-      } else {
-        Favicon(image: nil, pageURL: core.url, size: FaviconSize.placeholder)
       }
     }
+    .allowsHitTesting(false)
   }
 }
 #endif

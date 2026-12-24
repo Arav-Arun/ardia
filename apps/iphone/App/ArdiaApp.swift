@@ -1,6 +1,7 @@
 import ArdiaBrowsing
 import ArdiaDeck
 import ArdiaDesign
+import ArdiaDuo
 import ArdiaIntegration
 import ArdiaLibrary
 import ArdiaOnboarding
@@ -21,10 +22,12 @@ struct ArdiaApp: App {
   @State private var model: AppModel
   @State private var deck: DeckController
   @State private var library: LibraryStore
+  @State private var spaces: DeckSpaceDirectory
   @Environment(\.scenePhase) private var scenePhase
   private let launch: LaunchOptions
   private let systemScreen: AnyView?
   private let live: LiveServices?
+  private let settings: any SettingsServices
   private let tracing: Bool
 
   init() {
@@ -32,6 +35,15 @@ struct ArdiaApp: App {
     let launch = BuildFlags.isTestBuild ? LaunchOptions(arguments: arguments) : LaunchOptions()
     let tracing = BuildFlags.isTestBuild && arguments.contains("-ArdiaLaunchTrace")
     let withoutCore = BuildFlags.isTestBuild && arguments.contains("-ArdiaNoCore")
+    #if DEBUG
+    if BuildFlags.isTestBuild {
+      WebSession.shared.tracePageFrames = arguments.contains("-ArdiaTracePageFrames")
+      WebSession.shared.skipDataDetection = arguments.contains("-ArdiaSkipDataDetection")
+    }
+    #endif
+    let icons = PageImageFetcher()
+    FaviconLoader.shared.fetch = { await icons.icon(at: $0) }
+    FaviconLoader.shared.appIcon = mobileAppIcon
     let signer = AppLinkSigner()
     let opened = launch.demo || withoutCore ? nil : CoreBootstrap.runtime(tracing: tracing)
     let core: any CoreServices = opened?.0 ?? (launch.demo ? PreviewCoreServices.demo() : PreviewCoreServices())
@@ -49,10 +61,21 @@ struct ArdiaApp: App {
         : DeckController(app: model, thumbnails: snapshots.thumbnails))
     let library = live.map { LibraryStore(source: $0.library) } ?? (BuildFlags.isTestBuild ? LibraryDemo.store(arguments: arguments) : LibraryStore(source: PreviewLibrarySource()))
     if let live {
+      settings = live.settings
       model.isSyncEnabled = { [weak sync = live.sync] in sync?.isEnabled ?? false }
-      model.restoreArchivedTab = { [weak source = live.deckSource] id in source?.restoreClosed(id: id) ?? false }
+      model.fetchArchivedTab = { [weak source = live.deckSource] id in await source?.fetchClosed(id: id) }
+      model.restoreArchivedTab = { [weak source = live.deckSource] id, selecting in source?.restoreClosed(id: id, selecting: selecting) ?? false }
+    } else {
+      let demo = DemoSettingsServices.forLaunch()
+      demo.setBool(.deckGrid, deck.deck.layout == .grid)
+      settings = demo
+    }
+    model.makeSettingsSearch = { [weak settings] in
+      settings.map { SettingsSearchIndex(services: $0) }
     }
     model.canSearchByVoice = { VoiceAvailability.isAvailable }
+    model.airTraffic = AirTrafficStore(matcher: LiveAirTrafficMatcher())
+    deck.installSpaceRouting()
     live?.start()
     model.apply(launch)
     let integration = SystemIntegration.install(model: model, signer: signer, indexesSpotlight: !launch.demo) { ArdiaShortcuts.refresh() }
@@ -64,6 +87,7 @@ struct ArdiaApp: App {
     integration.summarizePage = { id in await WebSession.shared.existingTab(id)?.summaryForIntent() ?? .notLoaded }
     integration.findOnPage = { id, phrase in await WebSession.shared.find(phrase, inTab: id) }
     if let live {
+      live.forgetIndexedTabs = { await integration.forgetTabs() }
       integration.saveBookmark = { url, title in await live.pageMenu.addBookmark(url: url, title: title) }
       integration.clearHistory = { timeFrame in await live.settings.run(.clearData(ClearChoice(), ClearRange(timeFrame))) }
     }
@@ -93,6 +117,22 @@ struct ArdiaApp: App {
     _model = State(initialValue: model)
     _deck = State(initialValue: deck)
     _library = State(initialValue: library)
+    _spaces = State(initialValue: DeckSpaceDirectory(deck: deck))
+  }
+
+  private var mediaPreferences: MediaPreferences {
+    guard let settings = live?.settings else { return MediaPreferences() }
+    return MediaPreferences(
+      keepsPlaying: settings.bool(.keepsPlaying),
+      autoPictureInPicture: settings.bool(.autoPictureInPicture),
+      miniPlayer: settings.bool(.miniPlayer),
+      skipSeconds: settings.number(.mediaSkipSeconds)
+    )
+  }
+
+  private var duoPageEdge: DuoMetrics.CardEdge {
+    guard let settings = live?.settings else { return DuoMetrics.wideCardEdge(pageBorder: true, cornerRadius: Double(DuoMetrics.cardRadius)) }
+    return DuoMetrics.wideCardEdge(pageBorder: settings.bool(.pageBorder), cornerRadius: settings.number(.pageCornerRadius))
   }
 
   var body: some Scene {
@@ -107,18 +147,31 @@ struct ArdiaApp: App {
             .environment(\.searchGlassClarity, live?.settings.number(.glassClarity) ?? 0.5)
             .chromeGlassClarity(live?.settings.number(.glassClarity) ?? 0.5)
             .environment(\.deckTransition, deck.transition)
-            .environment(\.settingsServices, live?.settings)
+            .environment(\.settingsServices, settings)
+            .environment(\.mediaPreferences, mediaPreferences)
             .environment(\.onboardingSettings, live?.onboarding)
             .environment(\.pageMenuSource, live?.pageMenu)
+            .environment(\.designSystemGallery, BuildFlags.isTestBuild ? .designSystemGallery : nil)
+            .environment(\.spaceDirectory, spaces)
+            .environment(\.tabCleanup, deck.deck)
+            .environment(\.tabGrouping, deck.deck)
+            .environment(\.duoPageEdge, duoPageEdge)
+            .readsScreenLayout(forced: BuildFlags.isTestBuild ? DuoCanvas.mode(defaults: .standard) : nil)
             .modifier(VisibleTabEntity(model: model))
+            .modifier(DeckWarmup(controller: deck, selectedId: model.tabs.selectedId))
         }
       }
-      .preferredColorScheme(launch.scheme.map { $0 == .dark ? .dark : .light })
+      .preferredColorScheme(
+        launch.scheme.map { $0 == .dark ? .dark : .light }
+          ?? model.preferredDark.map { $0 ? .dark : .light }
+      )
       .onChange(of: model.preferredDark, initial: true) { _, dark in
         guard launch.scheme == nil else { return }
         let style: UIUserInterfaceStyle = dark.map { $0 ? .dark : .light } ?? .unspecified
-        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
-          scene.windows.forEach { $0.overrideUserInterfaceStyle = style }
+        UIView.performWithoutAnimation {
+          for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            scene.windows.forEach { $0.overrideUserInterfaceStyle = style }
+          }
         }
       }
       .onAppear {
@@ -127,6 +180,9 @@ struct ArdiaApp: App {
         DispatchQueue.main.async { LaunchTrace.mark("first-frame", printing: tracing) }
       }
       .onChange(of: scenePhase, initial: true) { _, phase in live?.scenePhaseChanged(phase) }
+      .onChange(of: settings.bool(.deckGrid), initial: true) { _, grid in deck.deck.layout = grid ? .grid : .stack }
+      .onChange(of: mediaPreferences, initial: true) { _, preferences in WebSession.shared.mediaPreferences = preferences }
+      .onChange(of: live?.settings.bool(.miniPlayerEverySpace) ?? false, initial: true) { _, everySpace in model.miniPlayerEverySpace = everySpace }
     }
     .commands { BrowserCommands(keys: BrowserKeyCommands(controller: deck)) }
   }
@@ -144,12 +200,15 @@ private struct LiveStart: View {
 extension ShellFeatures {
   static let ardia = ShellFeatures(
     start: { AnyView(LiveStart()) },
-    browsing: { AnyView(BrowsingRoot()) },
-    deck: { AnyView(DeckRoot()) },
+    browsing: { AnyView(DuoSurface(.browsing) { BrowsingRoot() }) },
+    deck: { AnyView(DuoSurface(.deck) { DeckRoot() }) },
     search: { AnyView(SearchRoot()) },
     sheet: { route in
       switch route {
-      case .pageMenu, .share: AnyView(PageMenuRoot(route: route))
+      case .pageMenu, .share:
+        AnyView(PageMenuRoot(route: route) { source, site in
+          CurrentSiteSettings(source: source, site: site)
+        })
       case .settings, .passwordsPicker: AnyView(SettingsRoot(route: route))
       case .library, .archive, .spaces: AnyView(LibraryRoot(route: route))
       }
@@ -160,6 +219,7 @@ extension ShellFeatures {
       case .reader, .browseForMe, .scanner: AnyView(ReaderRoot(route: route))
       }
     },
-    onboarding: { AnyView(OnboardingRoot()) }
+    onboarding: { AnyView(OnboardingRoot()) },
+    miniPlayer: { AnyView(MiniPlayerLayer()) }
   )
 }

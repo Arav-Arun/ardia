@@ -6,8 +6,17 @@ use serde_json::{Map, Value};
 
 use crate::tokens::TypeSize;
 
+mod schema;
+pub(crate) use schema::{look_schema, schema_number};
+
 pub const LOOK_KEYS: [&str; 4] = ["type", "metrics", "layout", "icons"];
-pub const MONO_FAMILY: &str = "Menlo";
+pub const MONO_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "monospace"
+};
 pub const TYPE_SIZES: [(&str, TypeSize); 7] = [
     ("badge", TypeSize::Badge),
     ("tiny", TypeSize::Tiny),
@@ -27,13 +36,13 @@ const FONT_WEIGHTS: [&str; 9] = [
     "100", "200", "300", "400", "500", "600", "700", "800", "900",
 ];
 const RADII: [(&str, f32, f32); 7] = [
-    ("row", 10.0, 24.0),
-    ("pinned", 10.0, 24.0),
-    ("tile", 8.0, 24.0),
-    ("control", 4.0, 12.0),
-    ("toolbar", 7.0, 24.0),
-    ("panel", 12.0, 28.0),
-    ("sheet", 16.0, 32.0),
+    ("row", crate::layout::sidebar::ROW_RADIUS, 24.0),
+    ("pinned", crate::layout::sidebar::PINNED_TILE_RADIUS, 24.0),
+    ("tile", crate::tokens::radius::CONTROL, 24.0),
+    ("control", crate::tokens::radius::BADGE, 12.0),
+    ("toolbar", crate::tokens::radius::TOOLBAR, 24.0),
+    ("panel", crate::tokens::radius::CARD, 28.0),
+    ("sheet", crate::tokens::radius::SHEET, 32.0),
 ];
 pub const CHROME_PARTS: [&str; 7] = [
     "pinned",
@@ -45,6 +54,11 @@ pub const CHROME_PARTS: [&str; 7] = [
     "profile",
 ];
 const PLACES: [&str; 2] = ["top", "bottom"];
+const SCALE: (f32, f32) = (0.85, 1.3);
+const ROW_HEIGHTS: (f32, f32) = (24.0, 56.0);
+const ROW_GAPS: (f32, f32) = (0.0, 12.0);
+const PINNED_HEIGHTS: (f32, f32) = (28.0, 72.0);
+const SIDEBAR_WIDTHS: (f32, f32) = (160.0, 400.0);
 pub const ROW_HEIGHT: f32 = 34.0;
 pub const ROW_GAP: f32 = 3.0;
 pub const PINNED_HEIGHT: f32 = 41.0;
@@ -155,9 +169,9 @@ fn parse_type(
                     "{at} must be a font family name (1 to 64 characters, no space at either end)"
                 )),
             },
-            "scale" => match number(value, 0.85, 1.3) {
+            "scale" => match number(value, SCALE.0, SCALE.1) {
                 Some(v) => scale = v,
-                None => report(format!("{at} {}", number_rule(0.85, 1.3))),
+                None => report(format!("{at} {}", number_rule(SCALE.0, SCALE.1))),
             },
             "sizes" => {
                 let Some(given) = value.as_object() else {
@@ -234,22 +248,22 @@ fn parse_metrics(
         };
         match key.as_str() {
             "rowHeight" => {
-                if let Some(v) = set(24.0, 56.0, report) {
+                if let Some(v) = set(ROW_HEIGHTS.0, ROW_HEIGHTS.1, report) {
                     look.metrics.row_height = v;
                 }
             }
             "rowGap" => {
-                if let Some(v) = set(0.0, 12.0, report) {
+                if let Some(v) = set(ROW_GAPS.0, ROW_GAPS.1, report) {
                     look.metrics.row_gap = v;
                 }
             }
             "pinnedHeight" => {
-                if let Some(v) = set(28.0, 72.0, report) {
+                if let Some(v) = set(PINNED_HEIGHTS.0, PINNED_HEIGHTS.1, report) {
                     look.metrics.pinned_height = v;
                 }
             }
             "sidebarWidth" => {
-                if let Some(v) = set(160.0, 400.0, report) {
+                if let Some(v) = set(SIDEBAR_WIDTHS.0, SIDEBAR_WIDTHS.1, report) {
                     look.sidebar_width = Some(v);
                 }
             }
@@ -404,12 +418,14 @@ pub(crate) fn set_plugin_style(style: crate::plugin_style::Style) {
 }
 
 pub fn configured_width() -> Option<f32> {
-    ACTIVE
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .base
-        .as_ref()?
-        .sidebar_width
+    crate::dev_tokens::value(crate::dev_tokens::TokenSlot::MetricsSidebarWidth).or_else(|| {
+        ACTIVE
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .base
+            .as_ref()?
+            .sidebar_width
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -529,11 +545,13 @@ pub fn new_tab_at_top() -> Option<bool> {
 }
 
 pub fn themed_metrics() -> Option<LookMetrics> {
-    with_look(|look| look.map(|l| l.metrics))
+    crate::dev_tokens::metrics_over(with_look(|look| look.map(|l| l.metrics)))
 }
 
 pub fn home_sidebar_width() -> f32 {
-    with_look(|look| look?.sidebar_width).map_or(crate::layout::DEFAULT_SIDEBAR_WIDTH, f32::round)
+    crate::dev_tokens::value(crate::dev_tokens::TokenSlot::MetricsSidebarWidth)
+        .or_else(|| with_look(|look| look?.sidebar_width))
+        .map_or(crate::layout::DEFAULT_SIDEBAR_WIDTH, f32::round)
 }
 
 #[cfg(test)]
@@ -649,22 +667,22 @@ mod tests {
         use crate::tokens::radius;
         assert_eq!(
             [
+                radius::badge(),
                 radius::control(),
-                radius::tile(),
-                radius::panel(),
+                radius::card(),
                 radius::sheet(),
                 radius::toolbar(),
                 radius::chrome(),
                 radius::pinned(),
             ],
-            [4.0, 8.0, 12.0, 16.0, 7.0, 10.0, 10.0]
+            [4.0, 8.0, 12.0, 16.0, 8.0, 10.0, 10.0]
         );
         let (look, _) = parsed(json!({"metrics": {"radius": {"panel": 20, "row": 4}}}));
         assert!(set_active_look(look));
-        let themed = (radius::panel(), radius::chrome(), radius::tile());
+        let themed = (radius::card(), radius::chrome(), radius::control());
         set_active_look(None);
         assert_eq!(themed, (20.0, 4.0, 8.0));
-        assert_eq!(radius::panel(), 12.0);
+        assert_eq!(radius::card(), 12.0);
     }
 
     #[test]

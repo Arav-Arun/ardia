@@ -47,6 +47,18 @@ import Testing
 }
 
 @Suite struct MediaReportTests {
+  @Test func `manual pop out requires a supported playing inline video`() throws {
+    func canPopOut(state: String = "playing", video: Bool = true, supported: Bool = true, floating: Bool = false) throws -> Bool {
+      let report = try #require(MediaReport.parse(["state": state, "video": video, "canPip": supported, "pip": floating]))
+      return report.canPopOut
+    }
+    #expect(try canPopOut())
+    #expect(try !canPopOut(state: "paused"))
+    #expect(try !canPopOut(video: false))
+    #expect(try !canPopOut(supported: false))
+    #expect(try !canPopOut(floating: true))
+  }
+
   @Test func `a well formed report parses`() throws {
     let report = try #require(MediaReport.parse(["state": "playing", "title": "Song", "artist": "A", "duration": 200.0, "position": 12.5, "rate": 1.0, "video": true]))
     #expect(report.state == .playing)
@@ -64,6 +76,22 @@ import Testing
     #expect(MediaReport.shown(paused, replacing: playing) == paused)
     #expect(MediaReport.shown(playing, replacing: nil) == playing)
     #expect(MediaReport.shown(ended, replacing: playing) == nil)
+  }
+
+  @Test func `a paused video floating in Picture in Picture keeps its player and reports that it floats`() throws {
+    let floating = try #require(MediaReport.parse(["state": "paused", "title": "Clip", "video": true, "pip": true]))
+    #expect(floating.inPictureInPicture)
+    #expect(MediaReport.shown(floating, replacing: nil) == floating)
+    var inline = floating
+    inline.inPictureInPicture = false
+    #expect(MediaReport.change(from: floating, to: inline, elapsed: 0) == .presentation)
+    #expect(try #require(MediaReport.parse(["state": "playing", "pip": 1])).inPictureInPicture == false)
+  }
+
+  @Test func `the Picture in Picture command aims only at videos and toggles`() {
+    #expect(MediaCommand.pictureInPicture.needsVideo)
+    #expect(!MediaCommand.pause.needsVideo)
+    #expect(PageScripts.mediaCommand(.pictureInPicture, skipSeconds: 15).contains("if (floating(element)) { leave(); } else { enter(); }"))
   }
 
   @Test func `hostile values are rejected or clamped`() throws {

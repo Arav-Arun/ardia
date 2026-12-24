@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,6 +49,7 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.text.NumberFormat
 import java.util.Date
+import com.ardia.design.Corners
 
 internal data class ListFacts(val text: String, val isWarning: Boolean)
 
@@ -202,7 +202,7 @@ internal fun FilterListsPane(blocking: AndroidBlocking, openList: (String) -> Un
     state.lists.groupBy { it.group }.forEach { (group, items) ->
         SettingsGroup(header = group.title) {
             items.forEach { list ->
-                custom {
+                item {
                     FilterListRow(list, now, open = { openList(list.id) }) { on -> blocking.lists.setEnabled(list.id, on) }
                 }
             }
@@ -227,18 +227,18 @@ internal fun FilterListsPane(blocking: AndroidBlocking, openList: (String) -> Un
 private fun FilterListRow(list: FilterListInfo, now: Long, open: () -> Unit, toggle: (Boolean) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val facts = FilterListWords.facts(list, now, relativeTime)
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = SettingsLayout.rowInset, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f).clickable(role = Role.Button, onClick = open), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(list.title, style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 2)
-            Text(facts.text, style = MaterialType.bodyMedium, color = if (facts.isWarning) scheme.error else scheme.onSurfaceVariant)
-        }
-        if (FilterListWords.isBusy(list)) CircularProgressIndicator(Modifier.size(18.dp), color = scheme.onSurfaceVariant, strokeWidth = 2.dp)
-        Box(Modifier.toggleable(list.isEnabled, role = Role.Switch, onValueChange = toggle)) { SettingsSwitch(list.isEnabled, enabled = true) }
-    }
+    SettingsSegmentedRow(
+        title = list.title,
+        onClick = open,
+        supporting = facts.text,
+        supportingColor = if (facts.isWarning) scheme.error else null,
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (FilterListWords.isBusy(list)) CircularProgressIndicator(Modifier.size(18.dp), color = scheme.onSurfaceVariant, strokeWidth = 2.dp)
+                Box(Modifier.toggleable(list.isEnabled, role = Role.Switch, onValueChange = toggle)) { SettingsSwitch(list.isEnabled, enabled = true) }
+            }
+        },
+    )
 }
 
 @Composable
@@ -363,7 +363,7 @@ internal fun MyFiltersPane(browser: Browser) {
         OutlinedTextField(
             value = text,
             onValueChange = { FilterListsNav.myFiltersDraft = it },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp).clip(RoundedCornerShape(16.dp)).background(scheme.surfaceBright),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp).clip(Corners.field).background(scheme.surfaceBright),
             placeholder = { Text(FilterListWords.myFiltersPlaceholder, fontFamily = FontFamily.Monospace) },
             textStyle = MaterialType.bodyMedium.copy(fontFamily = FontFamily.Monospace, color = scheme.onSurface),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),

@@ -17,8 +17,15 @@ nonisolated public struct MediaReport: Hashable, Sendable {
   public var position: Double
   public var rate: Double
   public var isVideo: Bool
+  public var inPictureInPicture: Bool
+  var automaticRequestID: String?
+  var supportsPictureInPicture = false
 
-  public init(state: State, title: String, artist: String, duration: Double?, position: Double, rate: Double, isVideo: Bool) {
+  var canPopOut: Bool {
+    isVideo && state == .playing && !inPictureInPicture && supportsPictureInPicture
+  }
+
+  public init(state: State, title: String, artist: String, duration: Double?, position: Double, rate: Double, isVideo: Bool, inPictureInPicture: Bool = false) {
     self.state = state
     self.title = title
     self.artist = artist
@@ -26,12 +33,13 @@ nonisolated public struct MediaReport: Hashable, Sendable {
     self.position = position
     self.rate = rate
     self.isVideo = isVideo
+    self.inPictureInPicture = inPictureInPicture
   }
 
   public static func shown(_ report: MediaReport, replacing current: MediaReport?) -> MediaReport? {
     switch report.state {
     case .ended: nil
-    case .paused: current == nil ? nil : report
+    case .paused: current == nil && !report.inPictureInPicture ? nil : report
     case .playing: report
     }
   }
@@ -43,15 +51,19 @@ nonisolated public struct MediaReport: Hashable, Sendable {
     let rawPosition = number(fields["position"]) ?? 0
     let position = min(max(rawPosition, 0), duration ?? longestDuration)
     let rate = number(fields["rate"]).map { min(max($0, 0), 16) } ?? (state == .playing ? 1 : 0)
-    return MediaReport(
+    var report = MediaReport(
       state: state,
       title: text(fields["title"]),
       artist: text(fields["artist"]),
       duration: duration,
       position: position,
       rate: rate,
-      isVideo: (fields["video"] as? Bool) ?? false
+      isVideo: (fields["video"] as? Bool) ?? false,
+      inPictureInPicture: (fields["pip"] as? Bool) ?? false
     )
+    report.supportsPictureInPicture = fields["canPip"] as? Bool == true
+    report.automaticRequestID = (fields["autoPip"] as? String).flatMap { UUID(uuidString: $0)?.uuidString }
+    return report
   }
 
   static func number(_ value: Any?) -> Double? {
@@ -83,6 +95,11 @@ nonisolated public enum MediaCommand: String, Hashable, Sendable {
   case skipBack
   case skipForward
   case pictureInPicture
+  case enterPictureInPicture
+  case pauseUnlessFloating
+  case pauseUnlessFloatingOrFullScreen
+
+  var needsVideo: Bool { self == .pictureInPicture || self == .enterPictureInPicture }
 }
 
 nonisolated public enum MediaChange: Hashable, Sendable {

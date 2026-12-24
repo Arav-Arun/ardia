@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentSender
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
@@ -12,17 +13,23 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.ardia.android.browse.Browser
+import com.ardia.android.browse.PrivateScreen
 import com.ardia.android.browse.SearchOrigin
+import com.ardia.android.share.PhoneSpaces
 import com.ardia.android.system.IncomingLinks
 import com.ardia.android.system.LinkAction
 import com.ardia.android.system.LinkState
 import com.ardia.android.telemetry.NativeTelemetry
 import com.ardia.appmodel.SystemLink
 import com.ardia.android.ui.AppRoot
+import com.ardia.android.ui.ElementZapLayer
 import com.ardia.android.update.AppUpdates
 import com.ardia.browser.PageMediaFloat
 import com.ardia.browser.PageRequest
@@ -38,7 +45,6 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val app get() = application as ArdiaRustApp
     private var browser: Browser? = null
-    private var pendingIntent: Intent? = null
     private var choosing: PageRequest? = null
 
     @Volatile
@@ -60,11 +66,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) pendingIntent = intent
+        preferHighRefreshRate()
+        if (savedInstanceState == null) app.pendingIntent.value = intent
         NativePictureInPicture.created(this)
-        AppUpdates.noteLaunchIntent(this, intent)
-        setContent { AppRoot(app, ::chooseFor) }
-        AppIcons.markTask(this)
+        if (AppUpdates.noteLaunchIntent(this, intent)) app.launchSearchDecided = true
+        setContent {
+            Box(Modifier.fillMaxSize()) {
+                AppRoot(app, ::chooseFor)
+                ElementZapLayer(app)
+            }
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val handled = browser?.back() ?: false
@@ -80,13 +91,24 @@ class MainActivity : ComponentActivity() {
     private fun attach(ready: Browser) {
         browser = ready
         ready.attachActivity(this)
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) ready.engine.hostStarted()
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            ready.engine.hostStarted()
+            ready.becameActive()
+        }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) ready.engine.enterFront()
-        pendingIntent?.let(::handle)
-        pendingIntent = null
+        lifecycleScope.launch { PrivateScreen.shown(ready).collect { PrivateScreen.hideFromRecents(this@MainActivity, it) } }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ready.externalLinks.collect(::openOutside)
+                launch { ready.externalLinks.collect(::openOutside) }
+                app.settled.first { it }
+                AppIcons.markTask(this@MainActivity)
+                if (app.opensSearchOnLaunch(ready)) ready.newTab()
+                app.pendingIntent.collect { next ->
+                    if (next != null) {
+                        app.pendingIntent.value = null
+                        handle(next)
+                    }
+                }
             }
         }
     }
@@ -128,8 +150,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        AppUpdates.noteLaunchIntent(this, intent)
-        if (browser == null) pendingIntent = intent else handle(intent)
+        if (AppUpdates.noteLaunchIntent(this, intent)) app.launchSearchDecided = true
+        app.pendingIntent.value = intent
     }
 
     private fun handle(intent: Intent) {
@@ -172,7 +194,8 @@ class MainActivity : ComponentActivity() {
             incognitoShown = ready.incognito.value,
             isOpenTab = { id -> ready.tab(id)?.isPrivate == false },
         )
-        perform(ready, IncomingLinks.actionFor(link, source, state))
+        val space = if (signed) intent.getStringExtra(IncomingLinks.SPACE_EXTRA) else null
+        perform(ready, IncomingLinks.actionFor(link, source, state, space))
     }
 
     private fun dismissCovers(ready: Browser) {
@@ -187,7 +210,9 @@ class MainActivity : ComponentActivity() {
                 val checked = runCatching { validateExternalUrl(action.url, action.source.urlSource) }.getOrNull() ?: return
                 dismissCovers(ready)
                 ready.cancelSearch()
-                if (action.source.fromAnotherApp) {
+                if (action.spaceId != null && PhoneSpaces.open(ready, checked.url, action.spaceId)) {
+                    ready.setIncognito(false)
+                } else if (action.source.fromAnotherApp) {
                     ready.openFromApp(checked.url)
                 } else {
                     ready.setIncognito(false)
@@ -203,8 +228,7 @@ class MainActivity : ComponentActivity() {
             is LinkAction.Tray -> {
                 dismissCovers(ready)
                 ready.showStart()
-                ready.setIncognito(action.incognito)
-                ready.openSearch(SearchOrigin.Start, action.query)
+                if (ready.setIncognito(action.incognito)) ready.openSearch(SearchOrigin.Start, action.query)
             }
             LinkAction.Voice -> {
                 dismissCovers(ready)
@@ -259,10 +283,12 @@ class MainActivity : ComponentActivity() {
         away = false
         super.onStart()
         browser?.engine?.hostStarted()
+        browser?.becameActive()
     }
 
     override fun onResume() {
         super.onResume()
+        preferHighRefreshRate()
         HostTrips.returned()
         NativePictureInPicture.resumed(this)
         AppUpdates.cameToFront(this)
@@ -296,5 +322,19 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         browser?.detachActivity(this)
         super.onDestroy()
+    }
+
+    private fun preferHighRefreshRate() {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
+        val current = activeDisplay?.mode ?: return
+        val best = activeDisplay.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        val params = window.attributes
+        if (params.preferredDisplayModeId == best.modeId && params.preferredRefreshRate == best.refreshRate) return
+        params.preferredDisplayModeId = best.modeId
+        params.preferredRefreshRate = best.refreshRate
+        window.attributes = params
     }
 }
