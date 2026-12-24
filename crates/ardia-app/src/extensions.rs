@@ -6,6 +6,7 @@ use ardia_state::extension_rules::ExtensionInstallSource;
 use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::{ExtensionItem, ExtensionList, ExtensionPopupView, HostTopics};
 use ardia_ui::primitives::favicon::{PreparedImage, encoded_data_uri, prepared_data_uri};
+use ardia_ui::window::layout::Rect;
 use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
@@ -193,6 +194,7 @@ pub struct SidePanelEntry {
     pub shown_tabs: std::collections::HashSet<TabId>,
     pub closed_tabs: std::collections::HashSet<TabId>,
     pub closed_pages: std::collections::HashMap<String, std::collections::HashSet<TabId>>,
+    pub pages_before_reopen: std::collections::HashMap<TabId, Vec<EngineTabId>>,
     pub cards: Vec<SidePanelCard>,
     pub synced_for: Option<TabId>,
     pub sync_queued: bool,
@@ -202,6 +204,7 @@ pub struct SidePanelEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupEntry {
     pub extension_id: String,
+    pub anchor: Option<Rect>,
     pub name: String,
     pub engine_tab: EngineTabId,
     pub opened_on: TabId,
@@ -298,7 +301,7 @@ fn merge_actions(
                 if !state.title.is_empty() {
                     item.action_title = state.title.clone();
                 }
-                item.badge = state.badge_text.chars().take(4).collect();
+                item.badge = ardia_state::extension_rules::badge_text(&state.badge_text);
                 item.badge_color = state.badge_color.clone();
                 item.badge_text_color = state.badge_text_color.clone();
                 item.action_enabled = state.enabled;
@@ -954,42 +957,13 @@ impl AppCoordinator {
         });
     }
 
-    pub(crate) fn run_extension_action(&self, tab: &TabId, extension_id: &str) {
-        let Some(window) = self.window_of(tab) else {
-            return;
-        };
-        let same = self
-            .bridge
-            .lock()
-            .popups
-            .get(&window)
-            .is_some_and(|popup| popup.extension_id == extension_id);
-        self.close_popup(&window);
-        if same {
-            return;
-        }
-        let Some(engine_tab) =
-            self.extension_action_tab(tab, || PendingExtension::Action(extension_id.to_owned()))
-        else {
-            return;
-        };
-        let Some(engine) = self.engine() else {
-            return;
-        };
-        match engine.execute_extension_action(engine_tab, extension_id) {
-            Ok(result) if result == "popup" => {
-                self.open_extension_popup(&window, tab, extension_id)
-            }
-            Ok(result) if result == "sidePanel" => {
-                self.flip_side_panel_on(&window, Some(tab.clone()), extension_id)
-            }
-            Ok(result) if result == "none" => {}
-            Ok(result) => log::debug!("{extension_id} answered its click with {result}"),
-            Err(problem) => log::warn!("{tab} couldn't run {extension_id}: {problem}"),
-        }
-    }
-
-    pub(crate) fn open_extension_popup(&self, window: &WindowId, tab: &TabId, extension_id: &str) {
+    pub(crate) fn open_extension_popup(
+        &self,
+        window: &WindowId,
+        tab: &TabId,
+        extension_id: &str,
+        anchor: Option<Rect>,
+    ) {
         let (Some(engine_tab), Some(engine), Some(engine_window), Some(profile)) = (
             self.engine_tab(tab),
             self.engine(),
@@ -1068,6 +1042,7 @@ impl AppCoordinator {
                 window.clone(),
                 PopupEntry {
                     extension_id: extension_id.to_owned(),
+                    anchor,
                     name,
                     engine_tab: opened,
                     opened_on: tab.clone(),
@@ -1079,9 +1054,9 @@ impl AppCoordinator {
             bridge.mirror_escape_facts(window);
         }
         if self.hands_out_page_views()
-            && let (Some(side), Ok(view)) = (self.side(), engine.native_view_handle(opened))
+            && let Ok(view) = engine.native_view_handle(opened)
         {
-            side.borrow_mut().views.insert(opened, view);
+            self.keep_page_view(opened, view);
         }
         self.signal.emit(HostTopics::EXTENSIONS);
     }
@@ -1092,14 +1067,10 @@ impl AppCoordinator {
             self.defer_popup_close(window, entry.engine_tab);
             return None;
         }
-        let view = self.side().and_then(|side| {
-            side.borrow()
-                .views
-                .get(&entry.engine_tab)
-                .map(ardia_engine::NativeView::handle)
-        });
+        let view = self.held_page_view(entry.engine_tab);
         Some(ExtensionPopupView {
             extension_id: entry.extension_id,
+            anchor: entry.anchor,
             name: entry.name,
             view,
             size: entry.size,
@@ -1273,10 +1244,10 @@ impl AppCoordinator {
                 self.close_side_panel_on(window, shown_page);
             }
         } else {
-            self.open_side_panel(window, page, extension_id);
-            if let Some(shown) = shown_page {
-                self.forget_side_panel_close(window, &shown, extension_id);
+            if let Some(shown) = &shown_page {
+                self.renew_side_panel_if_closed(window, shown);
             }
+            self.open_side_panel(window, page, extension_id);
         }
     }
 
@@ -1331,7 +1302,7 @@ impl AppCoordinator {
             );
         }
         if let Some(tab) = &page {
-            self.forget_side_panel_close(window, tab, extension_id);
+            self.renew_side_panel_if_closed(window, tab);
         }
         if let Some(entry) = self.bridge.lock().side_panels.get_mut(window) {
             entry.opened = SIDE_PANEL_OPENS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1356,13 +1327,15 @@ impl AppCoordinator {
     }
 
     fn sync_side_panel_on(&self, window: &WindowId, page: Option<TabId>) {
-        let Some((extension_id, closed)) = ({
+        let Some((extension_id, closed, pages_before_reopen)) = ({
             let mut bridge = self.bridge.lock();
             bridge.side_panels.get_mut(window).map(|entry| {
                 entry.synced_for = page.clone();
                 (
                     entry.extension_id.clone(),
                     page.as_ref().is_some_and(|t| entry.closed_tabs.contains(t)),
+                    page.as_ref()
+                        .and_then(|t| entry.pages_before_reopen.remove(t)),
                 )
             })
         }) else {
@@ -1370,7 +1343,9 @@ impl AppCoordinator {
         };
         if closed {
             self.hide_side_panel(window);
-            return;
+            if pages_before_reopen.is_none() {
+                return;
+            }
         }
         let Some(tab) = page else {
             return;
@@ -1407,18 +1382,19 @@ impl AppCoordinator {
             }
             return;
         };
-        let page_closed = self
-            .bridge
-            .lock()
-            .side_panels
-            .get_mut(window)
-            .is_some_and(|entry| {
-                let closed = entry.closed_pages.contains_key(&url);
-                if closed {
-                    entry.shown_tabs.remove(&tab);
-                }
-                closed
-            });
+        let page_closed = pages_before_reopen.is_none()
+            && self
+                .bridge
+                .lock()
+                .side_panels
+                .get_mut(window)
+                .is_some_and(|entry| {
+                    let closed = entry.closed_pages.contains_key(&url);
+                    if closed {
+                        entry.shown_tabs.remove(&tab);
+                    }
+                    closed
+                });
         if page_closed {
             self.hide_side_panel(window);
             return;
@@ -1429,8 +1405,15 @@ impl AppCoordinator {
             .side_panels
             .get(window)
             .and_then(|entry| {
-                let card = entry.cards.iter().find(|card| card.url == url)?;
-                let switched_back = entry.tab.as_ref() != Some(&tab) && card.owners.contains(&tab);
+                let card = entry.cards.iter().find(|card| {
+                    card.url == url
+                        && pages_before_reopen
+                            .as_ref()
+                            .is_none_or(|pages| !pages.contains(&card.engine_tab))
+                })?;
+                let switched_back = pages_before_reopen.is_none()
+                    && entry.tab.as_ref() != Some(&tab)
+                    && card.owners.contains(&tab);
                 Some((Some(card.engine_tab), switched_back))
             })
             .unwrap_or((None, false));
@@ -1448,10 +1431,9 @@ impl AppCoordinator {
             ) {
                 Ok(Some(opened)) => {
                     if self.hands_out_page_views()
-                        && let (Some(side), Ok(view)) =
-                            (self.side(), engine.native_view_handle(opened))
+                        && let Ok(view) = engine.native_view_handle(opened)
                     {
-                        side.borrow_mut().views.insert(opened, view);
+                        self.keep_page_view(opened, view);
                     }
                     self.bridge.lock().popup_tabs.insert(opened, window.clone());
                     opened
@@ -1470,12 +1452,21 @@ impl AppCoordinator {
                 return;
             };
             entry.shown_tabs.insert(tab.clone());
-            if !entry.cards.iter().any(|card| card.engine_tab == opened) {
-                entry.cards.push(SidePanelCard {
+            entry.closed_tabs.remove(&tab);
+            if let Some(closed_with) = entry.closed_pages.remove(&url) {
+                entry.closed_tabs.retain(|id| !closed_with.contains(id));
+            }
+            let mut dropped = Vec::new();
+            match entry.cards.iter_mut().find(|card| card.url == url) {
+                Some(card) if card.engine_tab != opened => {
+                    dropped.push(std::mem::replace(&mut card.engine_tab, opened));
+                }
+                Some(_) => {}
+                None => entry.cards.push(SidePanelCard {
                     url,
                     engine_tab: opened,
                     owners: Default::default(),
-                });
+                }),
             }
             for card in &mut entry.cards {
                 card.owners.remove(&tab);
@@ -1490,7 +1481,6 @@ impl AppCoordinator {
             };
             let closed = entry.closed_tabs.clone();
             let closed_pages = entry.closed_pages.clone();
-            let mut dropped = Vec::new();
             entry.cards.retain(|card| {
                 let kept = card.engine_tab == opened
                     || (!closed_pages.contains_key(&card.url)
@@ -1597,14 +1587,9 @@ impl AppCoordinator {
             })
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Extension".to_owned());
-        let view = entry.engine_tab.and_then(|engine_tab| {
-            self.side().and_then(|side| {
-                side.borrow()
-                    .views
-                    .get(&engine_tab)
-                    .map(ardia_engine::NativeView::handle)
-            })
-        });
+        let view = entry
+            .engine_tab
+            .and_then(|engine_tab| self.held_page_view(engine_tab));
         Some(ardia_ui::host_data::SidePanelView {
             extension_id: entry.extension_id,
             title,
@@ -2301,6 +2286,60 @@ mod tests {
         world.app.poll_parked();
     }
 
+    #[test]
+    fn a_reopened_side_panel_page_is_shared_with_a_peek_and_kept_for_its_other_tabs() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(3);
+        let app = &world.app;
+        let window = app.store().snapshot().window_order[0].clone();
+        let [base, peek, other] = &world.hidden[..] else {
+            panic!("three hidden tabs");
+        };
+        let shown = || {
+            app.bridge.lock().side_panels[&window]
+                .engine_tab
+                .expect("a panel page")
+        };
+        let other_page = app.engine_tab(other).expect("a live page");
+        world.engine.set_tab_has_side_panels(other_page, false);
+        app.open_side_panel(&window, Some(world.front.clone()), "alpha");
+        for tab in [base, peek] {
+            app.sync_side_panel_on(&window, Some(tab.clone()));
+        }
+        world.pump();
+        let old = shown();
+        for tab in [base, peek] {
+            app.close_side_panel_on(&window, Some(tab.clone()));
+        }
+
+        app.renew_side_panel_if_closed(&window, peek);
+        app.open_side_panel(&window, Some(base.clone()), "alpha");
+        let renewed = shown();
+        assert_ne!(renewed, old, "reopening loads a new page");
+        app.sync_side_panel_on(&window, Some(peek.clone()));
+        assert_eq!(shown(), renewed, "the peek shares the new page");
+
+        app.bridge
+            .lock()
+            .side_panels
+            .get_mut(&window)
+            .expect("the panel")
+            .cards[0]
+            .url = "chrome-extension://alpha/first.html".into();
+        app.dispatch_quietly(ardia_state::Action::CloseTabs {
+            tabs: vec![base.clone(), peek.clone()],
+            last_closes_window: false,
+        });
+        world.pump();
+        world.engine.set_tab_has_side_panels(other_page, true);
+        app.sync_side_panel_on(&window, Some(other.clone()));
+        assert_ne!(shown(), renewed, "the other tab has its own page");
+        assert!(
+            world.engine.live_tabs().contains(&renewed),
+            "the front tab still owns the reopened page"
+        );
+    }
+
     fn queued_extension_confirmation(enabled: Option<bool>, retry_succeeds: Option<bool>) {
         use ardia_state::actions::Action;
         use ardia_state::windows::WindowKind;
@@ -2900,13 +2939,13 @@ mod tests {
             "a".into(),
             ardia_engine::ExtensionActionState {
                 title: "Alpha on this page".into(),
-                badge_text: "12345".into(),
+                badge_text: "123.8k".into(),
                 popup: Some(json!("chrome-extension://a/popup.html")),
                 ..Default::default()
             },
         );
         let merged = with_action_states(&items, &states);
-        assert_eq!(merged[0].badge, "1234");
+        assert_eq!(merged[0].badge, "124k");
         assert_eq!(merged[0].tooltip(), "Alpha on this page");
         assert_eq!(
             popup_url(&states, "a").as_deref(),

@@ -375,3 +375,47 @@ fn reopening_one_tabs_panel_leaves_another_tabs_closed_panel_closed() {
         app.begin_shutdown();
     }
 }
+
+#[test]
+fn opening_a_closed_panel_again_on_another_tab_loads_a_new_page() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        switch_to(&app, &window, &one);
+        let toggle = || {
+            app.extension_command(ExtensionCommand::ToggleSidePanel {
+                window: window.clone(),
+                extension_id: "a".into(),
+            });
+            show(&app, &window);
+        };
+        toggle();
+        let before = engine.live_tabs();
+        switch_to(&app, &window, &two);
+        let shared = engine
+            .live_tabs()
+            .into_iter()
+            .find(|tab| !before.contains(tab))
+            .expect("the default page opens on the next tab");
+
+        close(&app, &window, by);
+        switch_to(&app, &window, &three);
+        toggle();
+        assert!(showing(&app, &window), "the toolbar button opens it again");
+        assert!(
+            !engine.live_tabs().contains(&shared),
+            "with a new page, not the closed one"
+        );
+        switch_to(&app, &window, &two);
+        assert!(
+            showing(&app, &window),
+            "the tab it was closed on shows the new page"
+        );
+        app.begin_shutdown();
+    }
+}

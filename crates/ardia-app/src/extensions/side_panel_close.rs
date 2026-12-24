@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ardia_state::{TabId, WindowId};
 
 use crate::coordinator::AppCoordinator;
@@ -54,6 +52,7 @@ impl AppCoordinator {
                     .insert(tab.clone());
             }
             entry.shown_tabs.remove(&tab);
+            entry.pages_before_reopen.remove(&tab);
             entry.closed_tabs.insert(tab);
             let shows_closed_page = |id: &TabId| {
                 entry.cards.iter().any(|card| {
@@ -72,33 +71,28 @@ impl AppCoordinator {
         }
     }
 
-    pub(super) fn forget_side_panel_close(
-        &self,
-        window: &WindowId,
-        tab: &TabId,
-        extension_id: &str,
-    ) {
+    pub(super) fn renew_side_panel_if_closed(&self, window: &WindowId, tab: &TabId) {
+        let Some(extension_id) = self
+            .bridge
+            .lock()
+            .side_panels
+            .get(window)
+            .map(|entry| entry.extension_id.clone())
+        else {
+            return;
+        };
         let url = self
             .engine_tab(tab)
             .zip(self.engine())
-            .and_then(|(engine_tab, engine)| engine.side_panel_url(engine_tab, extension_id).ok())
+            .and_then(|(engine_tab, engine)| engine.side_panel_url(engine_tab, &extension_id).ok())
             .flatten();
-        let mut bridge = self.bridge.lock();
-        let Some(entry) = bridge.side_panels.get_mut(window) else {
-            return;
-        };
-        entry.closed_tabs.remove(tab);
-        let reopened = entry
-            .closed_pages
-            .extract_if(|page, tabs| match &url {
-                Some(url) => page == url,
-                None => tabs.contains(tab),
-            })
-            .flat_map(|(_, tabs)| tabs)
-            .collect::<HashSet<_>>();
-        entry
-            .closed_tabs
-            .retain(|closed| !reopened.contains(closed));
+        if let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
+            && (entry.closed_tabs.contains(tab)
+                || url.is_some_and(|url| entry.closed_pages.contains_key(&url)))
+        {
+            let pages = entry.cards.iter().map(|card| card.engine_tab).collect();
+            entry.pages_before_reopen.insert(tab.clone(), pages);
+        }
     }
 
     fn panel_turned_on_per_tab(&self, window: &WindowId, closing: &TabId) -> bool {
@@ -115,7 +109,7 @@ impl AppCoordinator {
             return false;
         };
         let profile = self.engine_profile_of(closing);
-        let state = self.store.snapshot();
+        let state = self.shown_state();
         state
             .tabs
             .values()
