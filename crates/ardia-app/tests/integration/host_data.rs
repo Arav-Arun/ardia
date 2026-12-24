@@ -962,6 +962,12 @@ fn reopening_a_side_panel_closed_on_this_tab_loads_a_new_page_while_another_tab_
     let first = h.active();
     h.loaded_extensions(&window);
     click(&first);
+    let without = h.new_tab(NewTab {
+        url: Some("https://without.example/".into()),
+        ..NewTab::default()
+    });
+    let without = h.app.engine_tab(&without).expect("a live page");
+    h.engine.set_tab_has_side_panels(without, false);
     let second = h.new_tab(NewTab {
         url: Some("https://second.example/".into()),
         ..NewTab::default()
@@ -1100,6 +1106,7 @@ fn a_toolbar_click_under_a_peek_reopens_the_peeks_own_side_panel_page() {
             .extension_command(ardia_ui::host::ExtensionCommand::ExecuteAction {
                 tab: tab.clone(),
                 extension_id: "alpha".into(),
+                anchor: None,
             });
         h.app.pump();
         let _ = h.app.side_panel(&window);
