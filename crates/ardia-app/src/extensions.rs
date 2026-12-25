@@ -16,6 +16,7 @@ mod changes;
 mod commands;
 mod icons;
 mod popup_focus;
+pub(crate) mod popup_height;
 
 pub(crate) use icons::TabActions;
 mod side_panel_close;
@@ -449,7 +450,7 @@ impl AppCoordinator {
     fn shown_tab(&self, window: &WindowId) -> Option<TabId> {
         self.store
             .snapshot()
-            .active_tab(window.as_str())
+            .shown_page(window.as_str())
             .map(|tab| tab.id.clone())
     }
 
@@ -1236,7 +1237,7 @@ impl AppCoordinator {
             .get(window)
             .is_some_and(|panel| panel.extension_id == extension_id && !panel.hidden);
         let shown_page = self
-            .panel_page(window)
+            .shown_tab(window)
             .filter(|shown| page.as_ref() != Some(shown));
         if showing {
             self.close_side_panel_on(window, page);
@@ -1263,7 +1264,7 @@ impl AppCoordinator {
             return;
         }
         if flag(panel, "open") {
-            self.open_side_panel(&window, self.panel_page(&window), &extension_id);
+            self.open_side_panel(&window, self.shown_tab(&window), &extension_id);
         } else if self
             .bridge
             .lock()
@@ -1273,14 +1274,6 @@ impl AppCoordinator {
         {
             self.shut_side_panel(&window);
         }
-    }
-
-    fn panel_page(&self, window: &WindowId) -> Option<TabId> {
-        let state = self.store.snapshot();
-        state
-            .shown_peek(window.as_str())
-            .map(|peek| peek.tab_id.clone())
-            .or_else(|| state.active_tab(window.as_str()).map(|tab| tab.id.clone()))
     }
 
     fn open_side_panel(&self, window: &WindowId, page: Option<TabId>, extension_id: &str) {
@@ -1323,7 +1316,7 @@ impl AppCoordinator {
     }
 
     fn sync_side_panel(&self, window: &WindowId) {
-        self.sync_side_panel_on(window, self.panel_page(window));
+        self.sync_side_panel_on(window, self.shown_tab(window));
     }
 
     fn sync_side_panel_on(&self, window: &WindowId, page: Option<TabId>) {
@@ -1538,7 +1531,7 @@ impl AppCoordinator {
         &self,
         window: &WindowId,
     ) -> Option<ardia_ui::host_data::SidePanelView> {
-        let page = self.panel_page(window);
+        let page = self.shown_tab(window);
         let stale = self
             .bridge
             .lock()

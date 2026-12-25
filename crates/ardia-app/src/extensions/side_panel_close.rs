@@ -12,7 +12,7 @@ impl AppCoordinator {
                 .filter(|entry| !entry.hidden)
                 .and_then(|entry| entry.tab.clone())
         };
-        self.close_side_panel_on(window, shown.or_else(|| self.panel_page(window)));
+        self.close_side_panel_on(window, shown.or_else(|| self.shown_tab(window)));
     }
 
     pub(super) fn close_side_panel_on(&self, window: &WindowId, tab: Option<TabId>) {
