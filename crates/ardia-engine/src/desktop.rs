@@ -38,6 +38,7 @@ use crate::engine_api::{
 
 #[cfg(windows)]
 use crate::windows as hidden_windows;
+mod clipboard;
 mod extension_requests;
 #[cfg(not(windows))]
 mod hidden_windows;
@@ -750,7 +751,7 @@ struct DesktopTab {
     key: String,
     window: Option<EngineWindowId>,
     info: TabInfo,
-    discarded: bool,
+    reannounce_url: bool,
     phase: Phase,
     frame: Option<Rect>,
     frame_request: u64,
@@ -1364,7 +1365,7 @@ impl DesktopShared {
             window,
             wants_window: flag("window"),
             popup: rect_of(payload.get("popup")),
-            from_click: flag("fromClick"),
+            click: OfferClick::told(flag("fromClick"), flag("mouseClick")),
             target_window,
             before,
         };
@@ -1422,7 +1423,7 @@ impl DesktopShared {
                     if loading && !entry.info.loading {
                         events.push(EngineEvent::LoadingChanged { tab, loading: true });
                     }
-                    if url != entry.info.url {
+                    if std::mem::take(&mut entry.reannounce_url) || url != entry.info.url {
                         entry.info.url = url.clone();
                         events.push(EngineEvent::UrlChanged { tab, url });
                     }
@@ -1545,7 +1546,7 @@ impl DesktopShared {
                     }
                 }
                 "discarded" => {
-                    entry.discarded = true;
+                    entry.reannounce_url = false;
                     entry.info.discarded = true;
                     events.push(EngineEvent::DiscardedChanged {
                         tab,
@@ -1554,8 +1555,8 @@ impl DesktopShared {
                     });
                 }
                 "ready" => {
-                    if std::mem::take(&mut entry.discarded) {
-                        entry.info.discarded = false;
+                    if std::mem::take(&mut entry.info.discarded) {
+                        entry.reannounce_url = true;
                         events.push(EngineEvent::DiscardedChanged {
                             tab,
                             discarded: false,
@@ -1747,6 +1748,8 @@ pub struct DesktopEngine<T: DesktopTransport> {
     transport: Arc<T>,
     tab_containers: host_info::CapabilityCache,
     extension_windows: host_info::CapabilityCache,
+    private_clipboard: host_info::CapabilityCache,
+    page_in_front: host_info::CapabilityCache,
     owner: ThreadId,
     _stays_on_its_thread: PhantomData<MutexGuard<'static, ()>>,
 }
@@ -1853,6 +1856,8 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             transport: Arc::new(transport),
             tab_containers: host_info::CapabilityCache::new(),
             extension_windows: host_info::CapabilityCache::new(),
+            private_clipboard: host_info::CapabilityCache::new(),
+            page_in_front: host_info::CapabilityCache::new(),
             owner: std::thread::current().id(),
             _stays_on_its_thread: PhantomData,
         })
@@ -1921,6 +1926,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         self.transport.abandon_host_calls();
         self.tab_containers.set(None);
         self.extension_windows.set(None);
+        self.private_clipboard.set(None);
         self.transport.stop();
         self.shared.bus.close();
     }
@@ -2819,45 +2825,6 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         }
     }
 
-    fn read_clipboard_text(&self) -> Reply<String> {
-        if self.backend() != EngineBackend::Linux {
-            self.shared.note_unsupported_op();
-            return Reply::err(EngineError::Unsupported("read the clipboard"));
-        }
-        if let Err(error) = self
-            .on_owner()
-            .and_then(|_| self.require_host("read the clipboard"))
-        {
-            return Reply::err(error);
-        }
-        let (responder, reply) = Reply::channel();
-        let shared = Arc::downgrade(&self.shared);
-        self.transport.host_call(
-            "engine.op",
-            &json!({ "op": "readClipboardText" }),
-            0,
-            Box::new(move |result| {
-                if matches!(&result, Err(EngineError::Unsupported(_)))
-                    && let Some(shared) = shared.upgrade()
-                {
-                    shared.note_unsupported_op();
-                }
-                responder.send(result.and_then(|answer| {
-                    answer
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            EngineError::BadReply(format!(
-                                "readClipboardText answered {answer} without text"
-                            ))
-                        })
-                }))
-            }),
-        );
-        reply
-    }
-
     fn hold_tabs_for_cli(&self, holds: &[CliHold]) -> EngineResult<CliHoldsKept> {
         self.hold_tabs_for_cli_op(holds)
     }
@@ -3007,11 +2974,15 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
                     let request = state.request_visibility(tab, true).expect("checked above");
                     (key, native, frame, request)
                 };
+                let tells_front = self.host_takes_page_in_front();
                 if let Some(frame) = frame {
                     let shown = self.sync("tab.show", show_args(&key, Some(frame)), native)?;
                     acknowledged("tab.show", &shown)?;
                 }
                 self.shared.note_shown(tab, request, true);
+                if tells_front && let Err(problem) = self.note_page_in_front(window, &key) {
+                    log::debug!("{window} didn't note its page in front: {problem}");
+                }
                 Ok(())
             }
             WindowCommand::PlaceTab { tab, .. } => {
@@ -3191,6 +3162,10 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         self.answer_tab_prompt(tab, &command, Some(shown))
     }
 
+    fn close_agreed(&self, tab: EngineTabId, _: i32) -> EngineResult<()> {
+        self.close_now(tab)
+    }
+
     fn tab_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()> {
         command.validate()?;
         self.on_owner()?;
@@ -3331,6 +3306,10 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
 
     fn side_panel_url(&self, tab: EngineTabId, extension_id: &str) -> EngineResult<Option<String>> {
         self.extension_tab_query(tab, "sidePanelUrl", json!({ "extensionId": extension_id }))
+    }
+
+    fn run_extension_shortcut(&self, tab: EngineTabId, key: PressedKey) -> EngineResult<bool> {
+        self.extension_shortcut_op(tab, key)
     }
 
     fn resolve_password_prompt(
@@ -3531,6 +3510,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClipboardText;
     use crate::abi::{AcEngineEvent, AcEngineReply};
     use futures::executor::block_on;
     use std::ffi::CString;
@@ -3855,7 +3835,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_host_takes_the_link_peek_keys_and_other_hosts_refuse_them() {
+    fn windows_and_linux_hosts_take_the_link_peek_keys() {
         let (engine, host, _, _) = desktop();
         engine.set_link_keys("alt", "altShift").unwrap();
         let (verb, args, native) = host.calls.lock().last().cloned().unwrap();
@@ -3863,20 +3843,15 @@ mod tests {
         assert_eq!(args, json!({ "peek": "alt", "split": "altShift" }));
         assert_eq!(native, 0);
         *host.linux.lock() = true;
-        let before = host.calls.lock().len();
-        assert!(matches!(
-            engine.set_link_keys("shift", "altShift"),
-            Err(EngineError::Unsupported(_))
-        ));
-        assert_eq!(
-            host.calls.lock().len(),
-            before,
-            "Linux takes no peek.config"
-        );
+        engine.set_link_keys("shift", "altShift").unwrap();
+        let (verb, args, native) = host.calls.lock().last().cloned().unwrap();
+        assert_eq!(verb, "peek.config");
+        assert_eq!(args, json!({ "peek": "shift", "split": "altShift" }));
+        assert_eq!(native, 0);
     }
 
     #[test]
-    fn the_windows_host_learns_which_pages_peek_other_sites_by_their_keys() {
+    fn windows_and_linux_hosts_learn_which_pages_peek_other_sites_by_their_keys() {
         let (engine, host, window, profile) = desktop();
         let pinned = open(&engine, window, profile, true);
         let key = key_of(&engine, pinned);
@@ -3892,12 +3867,11 @@ mod tests {
         let (_, args, _) = host.calls.lock().last().cloned().unwrap();
         assert_eq!(args, json!({ "otherSitePages": [] }));
         *host.linux.lock() = true;
-        let before = host.calls.lock().len();
-        assert!(matches!(
-            engine.set_pages_peeking_other_sites(&[pinned]),
-            Err(EngineError::Unsupported(_))
-        ));
-        assert_eq!(host.calls.lock().len(), before);
+        engine.set_pages_peeking_other_sites(&[pinned]).unwrap();
+        let (verb, args, native) = host.calls.lock().last().cloned().unwrap();
+        assert_eq!(verb, "peek.config");
+        assert_eq!(args, json!({ "otherSitePages": [key] }));
+        assert_eq!(native, 0);
     }
 
     #[test]
@@ -4046,6 +4020,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_woken_discarded_tab_reports_its_url_again() {
+        let (engine, host, window, profile) = desktop();
+        let events = engine.subscribe();
+        let tab = open(&engine, window, profile, true);
+        let key = key_of(&engine, tab);
+        let page = json!({ "url": "https://a.test/", "title": "A", "canGoBack": false, "canGoForward": false, "isLoading": false, "committedUrl": "https://a.test/" });
+        navigate(&host, &key, page.clone());
+        send(
+            &host,
+            "tab",
+            json!({ "key": key, "name": "discarded", "data": {} }),
+        );
+        assert!(engine.tab_info(tab).unwrap().discarded);
+        events.drain();
+        send(
+            &host,
+            "tab",
+            json!({ "key": key, "name": "ready", "data": {} }),
+        );
+        assert!(!engine.tab_info(tab).unwrap().discarded);
+        let urls = || {
+            events
+                .drain()
+                .into_iter()
+                .filter(|e| matches!(e, EngineEvent::UrlChanged { .. }))
+                .collect::<Vec<_>>()
+        };
+        assert!(urls().is_empty());
+        send(
+            &host,
+            "tab",
+            json!({ "key": key, "name": "discarded", "data": {} }),
+        );
+        navigate(&host, &key, page.clone());
+        assert!(urls().is_empty());
+        send(
+            &host,
+            "tab",
+            json!({ "key": key, "name": "ready", "data": {} }),
+        );
+        assert!(urls().is_empty());
+        navigate(&host, &key, page.clone());
+        assert_eq!(
+            urls(),
+            vec![EngineEvent::UrlChanged {
+                tab,
+                url: "https://a.test/".into()
+            }]
+        );
+        navigate(&host, &key, page);
+        assert!(urls().is_empty());
+    }
+
     fn container_tab(
         engine: &DesktopEngine<FakeTransport>,
         window: EngineWindowId,
@@ -4145,6 +4173,70 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_asks_for_it_hears_which_page_is_in_front_after_it_shows() {
+        for asks in [true, false] {
+            let (engine, host, window, profile) = desktop();
+            *host.v2.lock() = true;
+            host.replies
+                .lock()
+                .insert("host.info:".into(), json!({ "pageInFront": asks }));
+            let page = open(&engine, window, profile, true);
+            let peek = open(&engine, window, profile, false);
+            let slot = Rect::new(10.0, 10.0, 400.0, 300.0);
+            for tab in [page, peek] {
+                engine.set_tab_slot(window, tab, Some(slot), &[]).unwrap();
+            }
+            host.calls.lock().clear();
+            for tab in [page, peek, page] {
+                engine
+                    .window_command(window, WindowCommand::ActivateTab { tab })
+                    .unwrap();
+            }
+            let expected: Vec<(Value, u64)> = [page, peek, page]
+                .into_iter()
+                .filter(|_| asks)
+                .map(|tab| {
+                    (
+                        json!({ "op": "pageInFront", "key": key_of(&engine, tab) }),
+                        0x5000,
+                    )
+                })
+                .collect();
+            assert_eq!(window_ops(&host), expected, "asks {asks}");
+            assert_eq!(
+                host.calls
+                    .lock()
+                    .iter()
+                    .filter(|(verb, _, _)| verb == "host.info")
+                    .count(),
+                1,
+                "the host is asked once"
+            );
+
+            engine
+                .attach_app_window(NativeWindowHandle(0x5000 as *mut c_void), Some(slot))
+                .unwrap();
+            let unplaced = open(&engine, window, profile, false);
+            host.calls.lock().clear();
+            engine
+                .window_command(window, WindowCommand::ActivateTab { tab: unplaced })
+                .unwrap();
+            let verbs: Vec<String> = host
+                .calls
+                .lock()
+                .iter()
+                .map(|(verb, _, _)| verb.clone())
+                .collect();
+            let wanted: &[&str] = if asks {
+                &["tab.show", "window.op"]
+            } else {
+                &["tab.show"]
+            };
+            assert_eq!(verbs, wanted, "the page shows before it is in front");
+        }
+    }
+
+    #[test]
     fn extension_windows_reach_a_host_that_lists_them_as_tab_keys_in_order() {
         let (engine, host, window, profile) = desktop();
         *host.v2.lock() = true;
@@ -4165,6 +4257,7 @@ mod tests {
                     done: Vec::new(),
                     active: Some(second),
                     pinned: 1,
+                    size: Some((1504, 816)),
                 },
             )
             .unwrap();
@@ -4178,6 +4271,7 @@ mod tests {
                     done: vec!["r1".into(), "r2".into()],
                     active: None,
                     pinned: 0,
+                    size: None,
                 },
             )
             .unwrap();
@@ -4197,7 +4291,7 @@ mod tests {
             window_ops(&host),
             vec![
                 (
-                    json!({ "op": "extensionWindow", "tabs": [key_of(&engine, second), key_of(&engine, first)], "focused": true, "state": "maximized", "active": key_of(&engine, second), "pinned": 1 }),
+                    json!({ "op": "extensionWindow", "tabs": [key_of(&engine, second), key_of(&engine, first)], "focused": true, "state": "maximized", "active": key_of(&engine, second), "pinned": 1, "widthDip": 1504, "heightDip": 816 }),
                     0x5000
                 ),
                 (
@@ -4389,6 +4483,7 @@ mod tests {
                     done: Vec::new(),
                     active: Some(tab),
                     pinned: 0,
+                    size: None,
                 },
             )
             .unwrap();
@@ -5250,6 +5345,7 @@ mod tests {
                     "file:///C:/Users/a/page.html".to_owned()
                 ],
                 sender: None,
+                pointer: None,
             }]
         );
     }
@@ -5272,6 +5368,7 @@ mod tests {
                     activation: Default::default(),
                     urls: vec!["https://ardia.dev/".to_owned()],
                     sender: None,
+                    pointer: None,
                 },
             ]
         );
@@ -5319,6 +5416,7 @@ mod tests {
                     activation: Default::default(),
                     urls: vec!["https://c.test/".to_owned()],
                     sender: None,
+                    pointer: None,
                 },
             ]
         );
@@ -5443,6 +5541,43 @@ mod tests {
         );
         send(&host, "bridge", Value::String("not an object".into()));
         assert!(events.drain().is_empty());
+    }
+
+    #[test]
+    fn an_offered_tab_says_whether_a_plain_mouse_click_opened_it() {
+        let (engine, host, window, profile) = desktop();
+        let events = engine.subscribe();
+        let source = open(&engine, window, profile, true);
+        for (told, click) in [
+            (
+                json!({ "fromClick": true, "mouseClick": true }),
+                OfferClick::PlainMouse,
+            ),
+            (
+                json!({ "fromClick": true, "mouseClick": false }),
+                OfferClick::Link,
+            ),
+            (json!({ "fromClick": true }), OfferClick::Link),
+            (
+                json!({ "fromClick": false, "mouseClick": true }),
+                OfferClick::None,
+            ),
+            (json!({}), OfferClick::None),
+        ] {
+            events.drain();
+            let mut offer = json!({
+                "adopt": "offered:31", "url": "https://clicked.test/", "foreground": true,
+                "window": false, "profile": "", "opener": key_of(&engine, source), "parent": "0"
+            });
+            for (key, value) in told.as_object().unwrap() {
+                offer[key] = value.clone();
+            }
+            send(&host, "tab.opened", offer);
+            match events.drain().pop() {
+                Some(EngineEvent::TabOffered { offer }) => assert_eq!(offer.click, click, "{told}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -6201,7 +6336,7 @@ mod tests {
         let (engine, host, _, _) = desktop();
         let before = host.calls.lock().len();
         assert!(matches!(
-            engine.read_clipboard_text().block(),
+            engine.read_clipboard_text(false).block(),
             Err(EngineError::Unsupported(_))
         ));
         assert_eq!(host.calls.lock().len(), before);
@@ -6213,7 +6348,7 @@ mod tests {
             json!({ "text": "https://ardia.dev/" }),
         );
         assert_eq!(
-            engine.read_clipboard_text().block().unwrap(),
+            engine.read_clipboard_text(false).block().unwrap(),
             "https://ardia.dev/"
         );
         let (verb, args, _) = host.calls.lock().last().cloned().unwrap();
@@ -6221,9 +6356,49 @@ mod tests {
         assert_eq!(args, json!({ "op": "readClipboardText" }));
         script(&host, "engine.op", "", json!({}));
         assert!(matches!(
-            engine.read_clipboard_text().block(),
+            engine.read_clipboard_text(false).block(),
             Err(EngineError::BadReply(_))
         ));
+    }
+
+    #[test]
+    fn a_hidden_instance_shares_text_only_with_a_private_engine_clipboard() {
+        for (linux, capabilities, private) in [
+            (true, json!([]), false),
+            (true, json!(["ArdiaShell.extensionWindows"]), false),
+            (true, json!(["ArdiaShell.privateClipboard"]), true),
+            (false, json!(["ArdiaShell.privateClipboard"]), false),
+        ] {
+            let (engine, host, _, _) = desktop();
+            *host.linux.lock() = linux;
+            host.replies
+                .lock()
+                .insert("host.info:".into(), json!({ "capabilities": capabilities }));
+            script(
+                &host,
+                "engine.op",
+                "",
+                json!({ "ok": true, "text": "a page's words" }),
+            );
+            engine.write_private_clipboard_text("a link");
+            assert_eq!(
+                engine.read_clipboard_text(true).block().is_ok(),
+                private,
+                "{capabilities}"
+            );
+            let sent: Vec<Value> = host
+                .calls
+                .lock()
+                .iter()
+                .filter(|(verb, _, _)| verb == "engine.op")
+                .map(|(_, args, _)| args.clone())
+                .collect();
+            let shared = [
+                json!({ "op": "writeClipboardText", "text": "a link" }),
+                json!({ "op": "readClipboardText" }),
+            ];
+            assert_eq!(sent, if private { &shared[..] } else { &[] });
+        }
     }
 
     #[test]

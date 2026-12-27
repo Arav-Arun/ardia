@@ -4,7 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ardia_state::ids::IdGen;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::sync_engine::scope::{ScopeState, SyncRecord};
+use ardia_state::sync_engine::clocks::Clocks;
+use ardia_state::sync_engine::scope::{
+    FileKind, FileMeta, Listing, ScopeOptions, ScopeState, SyncRecord, Transport, TransportError,
+    compact,
+};
 use ardia_state::{BrowserState, BrowserStore};
 use serde_json::Value;
 
@@ -14,13 +18,26 @@ use super::store::durable::{read_capped, read_regular_capped};
 use super::vault::PlainFolders;
 use super::{Durable, RealFs, SETTING_EDITS_REFUSED, SyncEngine, choices};
 
-struct CappedReads {
+pub(super) struct CappedReads {
     cap: AtomicU64,
     refuse_steps: std::sync::atomic::AtomicBool,
+    confirmed: parking_lot::Mutex<Option<Vec<u8>>>,
 }
 
 impl CappedReads {
-    fn lower_to(&self, cap: u64) {
+    pub(super) fn uncapped() -> Arc<CappedReads> {
+        Arc::new(CappedReads {
+            cap: AtomicU64::new(RealFs.read_cap()),
+            refuse_steps: std::sync::atomic::AtomicBool::new(false),
+            confirmed: Default::default(),
+        })
+    }
+
+    pub(super) fn confirm_only_the_state_now_in(&self, root: Option<&Path>) {
+        *self.confirmed.lock() = root.map(|root| std::fs::read(root.join("CURRENT")).unwrap());
+    }
+
+    pub(super) fn lower_to(&self, cap: u64) {
         self.cap.store(cap, Ordering::SeqCst);
     }
 }
@@ -34,6 +51,9 @@ impl Durable for CappedReads {
     }
     fn read_cap(&self) -> u64 {
         self.cap.load(Ordering::SeqCst)
+    }
+    fn read_up_to(&self, path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+        read_capped(path, cap.min(self.read_cap()))
     }
     fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
         RealFs.list(dir)
@@ -60,6 +80,11 @@ impl Durable for CappedReads {
         RealFs.rename(from, to)
     }
     fn fsync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let current = std::fs::read(dir.join("CURRENT")).ok();
+        let confirmed = self.confirmed.lock();
+        if confirmed.is_some() && current.is_some() && *confirmed != current {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
         RealFs.fsync_dir(dir)
     }
     fn remove(&self, path: &Path) -> std::io::Result<()> {
@@ -78,7 +103,7 @@ impl Durable for CappedReads {
 
 const SMALL_CAP: u64 = 64 * 1024;
 
-fn engine(data: &Path, fs: Arc<CappedReads>) -> Arc<SyncEngine> {
+pub(super) fn engine(data: &Path, fs: Arc<CappedReads>) -> Arc<SyncEngine> {
     let store = Arc::new(BrowserStore::in_memory(
         BrowserState::from_session(
             SessionData::fresh(LoadOptions::default()),
@@ -114,6 +139,7 @@ fn set_up(
     let fs = Arc::new(CappedReads {
         cap: AtomicU64::new(RealFs.read_cap()),
         refuse_steps: std::sync::atomic::AtomicBool::new(false),
+        confirmed: Default::default(),
     });
     let on = engine(data.path(), fs.clone());
     on.turn_on(&folder.path().to_string_lossy()).unwrap();
@@ -140,7 +166,7 @@ fn bulky_scope(records: usize) -> ScopeState {
     state
 }
 
-fn pend_a_bulk_scope_change(engine: &SyncEngine) {
+pub(super) fn pend_a_bulk_scope_change(engine: &SyncEngine) {
     engine
         .inner
         .lock()
@@ -187,7 +213,7 @@ fn a_setting_beside_a_bulk_change_over_the_read_cap_survives_quit_and_relaunch()
 
 #[test]
 fn a_setting_whose_own_step_is_refused_is_never_shown_as_applied() {
-    let _started = ardia_telemetry::test_client::start_shared(true);
+    let _started = ardia_telemetry::test_client::start_isolated(true);
     refused_counted();
     let (data, _folder, fs, on) = set_up(SMALL_CAP);
     fs.lower_to(64);
@@ -212,7 +238,7 @@ fn a_setting_whose_own_step_is_refused_is_never_shown_as_applied() {
 
 #[test]
 fn a_setting_that_crashes_while_it_is_saved_never_holds_up_the_next_one_or_a_quit() {
-    let _started = ardia_telemetry::test_client::start_shared(true);
+    let _started = ardia_telemetry::test_client::start_isolated(true);
     refused_counted();
     let (data, _folder, fs, on) = set_up(SMALL_CAP);
     let synced = |engine: &SyncEngine, kind: &str| engine.doc.lock().types.get(kind).copied();
@@ -234,6 +260,33 @@ fn a_setting_that_crashes_while_it_is_saved_never_holds_up_the_next_one_or_a_qui
     drop(on);
     let relaunched = engine(data.path(), fs);
     assert_eq!(synced(&relaunched, "bookmarks"), Some(false));
+}
+
+fn queue_a_setting_that_queues_a_refused_one(on: &Arc<SyncEngine>) {
+    let me = Arc::clone(on);
+    on.queue_setting_edit(
+        |_| {},
+        move |_, _| {
+            me.queue_setting_edit(|_| {}, |_, _| false, None);
+            true
+        },
+        None,
+    );
+    assert!(on.setting_edits_saved());
+}
+
+#[test]
+fn a_setting_queued_while_another_is_saved_is_counted_where_the_first_one_is() {
+    let _started = ardia_telemetry::test_client::start_isolated(true);
+    refused_counted();
+    let (_data, _folder, _fs, on) = set_up(SMALL_CAP);
+    queue_a_setting_that_queues_a_refused_one(&on);
+    assert_eq!(refused_counted(), 1);
+    {
+        let _nothing = ardia_telemetry::counts::counting_nothing();
+        queue_a_setting_that_queues_a_refused_one(&on);
+    }
+    assert_eq!(refused_counted(), 0);
 }
 
 #[test]
@@ -421,6 +474,7 @@ fn a_setting_saved_while_the_old_sync_files_wait_writes_only_that_setting() {
     let fs = Arc::new(CappedReads {
         cap: AtomicU64::new(RealFs.read_cap()),
         refuse_steps: std::sync::atomic::AtomicBool::new(false),
+        confirmed: Default::default(),
     });
     let waiting = engine(data.path(), fs);
     assert!(waiting.inner.lock().writer.deferred());
@@ -567,4 +621,138 @@ fn a_step_that_fails_after_its_compaction_keeps_the_unsaved_change_for_the_next_
     );
     assert!(!landed.scopes.contains_key("bulk2"));
     assert!(on.inner.lock().scopes.contains_key("bulk3"));
+}
+
+struct AnyFolder;
+
+impl Transport for AnyFolder {
+    fn write(&self, _: &str, _: &str) -> Result<String, TransportError> {
+        Ok("written here".to_owned())
+    }
+    fn read(&self, _: &str, _: &[String]) -> Result<Listing, TransportError> {
+        unreachable!()
+    }
+    fn remove(&self, _: &str, _: &[String]) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
+fn due_for_a_snapshot_after_another_computer() -> ScopeState {
+    let mut state = ScopeState::default();
+    let file = |k: FileKind, s: Option<u64>| FileMeta {
+        d: "A".to_owned(),
+        vv: (k == FileKind::Snapshot).then(Default::default),
+        k,
+        s,
+        at: 1_790_000_000_000,
+        b: Some(100),
+    };
+    state.vv.extend([("A".to_owned(), 41), ("B".to_owned(), 1)]);
+    let old = file(FileKind::Snapshot, None);
+    state.files.insert("old snapshot".to_owned(), old);
+    for s in 1..=41 {
+        let log = file(FileKind::Log, Some(s));
+        state.files.insert(format!("log {s}"), log);
+    }
+    state
+}
+
+#[test]
+fn going_back_to_the_saved_state_keeps_a_computers_wait_for_its_turn() {
+    let _quiet = ardia_telemetry::test_client::quiet_unless_counting();
+    for reloads in [0, 1, 3] {
+        let (_data, _folder, _fs, on) = set_up(RealFs.read_cap());
+        let state = due_for_a_snapshot_after_another_computer();
+        on.inner.lock().scopes.insert("turns".to_owned(), state);
+        on.save();
+        let writes = |through_sleep: fn() -> i64| {
+            let mut options = ScopeOptions {
+                through_sleep: &through_sleep,
+                ..ScopeOptions::default()
+            };
+            let now = 1_790_010_000_000;
+            let mut inner = on.inner.lock();
+            let state = inner.scopes.get_mut("turns").unwrap();
+            assert_eq!(state.files.len(), 42);
+            compact(state, &AnyFolder, "turns", "B", now, &mut options, false).unwrap()
+        };
+        assert!(!writes(|| 0), "it's the other computer's turn first");
+        for _ in 0..reloads {
+            on.reload_from_head();
+        }
+        assert!(!writes(|| 119_999));
+        assert!(writes(|| 120_000), "{reloads} reloads");
+    }
+}
+
+#[test]
+fn a_clock_correction_survives_going_back_to_the_saved_state_and_a_relaunch() {
+    const DAY: i64 = 86_400_000;
+    let _quiet = ardia_telemetry::test_client::quiet_unless_counting();
+    let (data, _folder, fs, on) = set_up(RealFs.read_cap());
+    let now = ardia_state::store::now_ms();
+    let began = |engine: &SyncEngine| engine.inner.lock().scopes["waits"].damaged["file"];
+    let mut state = ScopeState::default();
+    state.damaged.insert("file".to_owned(), now);
+    on.inner.lock().scopes.insert("waits".to_owned(), state);
+    on.doc.lock().setup_at = Some(now);
+    on.save();
+    for (round, saves) in [(1, false), (2, true), (3, false)] {
+        let corrected = now + round * 5 * DAY;
+        let follow = |at: i64| {
+            let mut inner = on.inner.lock();
+            inner.scopes["waits"].follow_computer_clock(Clocks {
+                wall: at,
+                passed: 0,
+            });
+            inner.scopes["waits"].take_clock_moves()
+        };
+        follow(corrected - 5 * DAY);
+        let moved = follow(corrected);
+        assert_eq!(moved, 5 * DAY);
+        let setup = on.doc.lock().setup_at.unwrap() + moved;
+        on.doc.lock().setup_at = Some(setup);
+        if saves {
+            on.save();
+        }
+        for _ in 0..3 {
+            on.reload_from_head();
+            assert_eq!(began(&on), corrected);
+            assert_eq!(on.doc.lock().setup_at.unwrap(), corrected);
+        }
+    }
+    on.save();
+    drop(on);
+    let relaunched = engine(data.path(), fs);
+    assert_eq!(began(&relaunched), now + 15 * DAY);
+    assert_eq!(relaunched.doc.lock().setup_at.unwrap(), now + 15 * DAY);
+}
+
+#[test]
+fn a_setup_time_ahead_of_the_clock_is_saved_as_now_and_waits_a_day_after_a_relaunch() {
+    use super::links::{app_scope_of, ready_to_pair};
+    const HOUR: i64 = 3_600_000;
+    let _quiet = ardia_telemetry::test_client::quiet_unless_counting();
+    let (data, _folder, fs, on) = set_up(RealFs.read_cap());
+    let now = ardia_state::store::now_ms();
+    let at = |wall: i64| Clocks { wall, passed: 0 };
+    {
+        let mut doc = on.doc.lock();
+        doc.joining = true;
+        doc.setup_at = Some(now + 120 * HOUR);
+    }
+    on.save();
+    app_scope_of(&mut on.doc.lock(), &mut super::Scopes::new(), at(now));
+    on.save();
+    drop(on);
+    for (hours, over) in [(1, false), (23, false), (25, true)] {
+        let relaunched = engine(data.path(), fs.clone());
+        let mut doc = relaunched.doc.lock().clone();
+        assert_eq!((doc.joining, doc.setup_at), (true, Some(now)), "{hours}");
+        let mut scopes = super::Scopes::new();
+        let clocks = at(now + hours * HOUR);
+        app_scope_of(&mut doc, &mut scopes, clocks);
+        let ready = ready_to_pair(&doc, &scopes[super::APP_SCOPE], clocks);
+        assert_eq!(ready, over, "{hours}");
+    }
 }

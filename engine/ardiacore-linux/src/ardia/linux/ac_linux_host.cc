@@ -47,6 +47,7 @@
 #include "ardia/linux/ac_linux_live_service.h"
 #include "ardia/linux/ac_linux_sync_service.h"
 #include "ardia/linux/ac_linux_desktop_core.h"
+#include "ardia/desktop/ac_desktop_host_core.h"
 #include "ardia/desktop/ac_desktop_platform.h"
 #include "ardia/desktop/ac_desktop_search_engine_policy.h"
 #include "ardia/desktop/ac_desktop_search_engines.h"
@@ -6653,10 +6654,12 @@ void ShellHostView::TabCommand(
   } else if (command == "sleepIfHidden") {
     const auto seconds = ardiacore::ParseLinuxSleepSeconds(values);
     if (!seconds) return std::move(done).Run(false, base::Value("sleepIfHidden requires a hidden time in seconds"));
+    ardiacore::LinuxKeepsPausedForSleepQuestion chrome_reasons_only(command);
     return std::move(done).Run(true, base::Value(ardiacore::SleepLinuxTabIfHidden(contents, *seconds, ardiacore::LinuxTabKeptAwakeNow(contents))));
   } else if (command == "sleepIfUnused") {
     const auto seconds = ardiacore::ParseLinuxSleepSeconds(values);
     if (!seconds) return std::move(done).Run(false, base::Value("sleepIfUnused requires an unused time in seconds"));
+    ardiacore::LinuxKeepsPausedForSleepQuestion chrome_reasons_only(command);
     return std::move(done).Run(true, base::Value(ardiacore::SleepLinuxTabIfUnused(contents, *seconds, ardiacore::LinuxTabKeptAwakeNow(contents))));
   } else if (command == "setFrozen") {
     const auto frozen = ardiacore::ParseLinuxFrozen(values);
@@ -9120,15 +9123,17 @@ void StartLinuxHost() {
   ardia::SetLinuxOpenUrlsSink(std::move(open_urls));
   ardia::desktop::Platform().InstallReauth();
   ardia::InstallCliTabInterceptors();
+  ardia::desktop::SkipAutomationTabsInTabRestore();
   ardiacore::InstallLinuxAgentPermissionPrompts();
   g_ardia_will_create_subresource_url_loader_factory =
       &ardia::MaybeProxyLeanURLLoaderFactory;
   g_ardia_linux_page_host_binder = &ardiacore::RegisterLinuxPageHostBinder;
+  ardiacore::AskBeforeLinuxDiscards();
   ardia::InstallCliNetworkRing();
-  if (ardiacore::StartLinuxAppHost()) return;
   ardia::InstallCliVisibleTabs();
   ardia::InstallCliConsoleRing();
   ardia::desktop::Platform().InstallLocationProvider();
+  if (ardiacore::StartLinuxAppHost()) return;
   g_ardia_linux_tab_shown = [](content::WebContents* contents) {
     for (const auto& [id, host] : Hosts()) {
       const int shown = host->TabShown(contents);

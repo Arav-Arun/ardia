@@ -179,13 +179,19 @@ impl Tx<'_> {
     }
 
     fn restore_shared_top_apps(&mut self, prev: &BrowserState) -> Vec<ProfileId> {
-        if self.window_restore.is_none() || self.s.persisted.parked_pins.is_empty() {
+        let restoring = self.window_restore.is_some();
+        if self.s.persisted.parked_pins.is_empty()
+            || !(restoring || super::pin_mirror::pins_may_differ(self.s, prev))
+        {
             return Vec::new();
         }
         let mut restored = Vec::new();
         let sharing = top_app_circles(self.s);
         let order = Arc::clone(&self.s.window_order);
-        for window in order.iter().filter(|id| !prev.windows.contains_key(*id)) {
+        for window in order
+            .iter()
+            .filter(|id| !restoring || !prev.windows.contains_key(*id))
+        {
             let Some(w) = regular(self.s.windows.get(window)).cloned() else {
                 continue;
             };

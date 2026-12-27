@@ -1,7 +1,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ardia_platform::OsKind;
+use ardia_platform::HostCapabilities;
 use ardia_state::auto_clean_up;
 use ardia_state::model::Millis;
 use ardia_state::store::now_ms;
@@ -38,9 +38,9 @@ impl AutoCleanUp {
     }
 }
 
-fn sleep_until_due(os: OsKind, due: Millis, now: Millis) -> Duration {
+fn sleep_until_due(host: HostCapabilities, due: Millis, now: Millis) -> Duration {
     let until_due = Duration::from_millis(due.saturating_sub(now).max(0) as u64);
-    if os.is_mac() {
+    if host.announces_system_wake() {
         until_due
     } else {
         until_due.min(Duration::from_secs(60))
@@ -156,8 +156,8 @@ impl Shared {
                                 plan.due = None;
                                 break;
                             }
-                            self.wake
-                                .wait_for(&mut plan, sleep_until_due(OsKind::current(), due, now));
+                            let wait = sleep_until_due(HostCapabilities::current(), due, now);
+                            self.wake.wait_for(&mut plan, wait);
                         }
                     }
                 }
@@ -233,6 +233,7 @@ fn start_timer(
 mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
+    use ardia_platform::OsKind;
     use ardia_state::NewTab;
     use ardia_state::ids::IdGen;
     use ardia_state::settings::SettingsPatch;
@@ -405,6 +406,62 @@ mod tests {
     }
 
     #[test]
+    fn a_webkit_tab_with_typed_text_outlives_every_clean_up() {
+        use ardia_ui::sidebar::clean_up_upsell::clean_up_now;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(3);
+        let store = world.app.store();
+        let window = store.snapshot().tabs[&world.front].window_id.clone();
+        let [written, left, read] = [&world.hidden[0], &world.hidden[1], &world.hidden[2]];
+        let listed = |tab: &TabId| store.snapshot().tabs.contains_key(tab);
+        for tab in [written, left] {
+            world.app.on_webkit_message(
+                tab,
+                crate::webkit::services::PageMessage {
+                    kind: "typed".into(),
+                    data: serde_json::Value::Null,
+                    frame: "webkit".into(),
+                    main_frame: true,
+                    origin: None,
+                    autofill: false,
+                    page_url: None,
+                },
+            );
+        }
+        world.app.webkit_services_committed(left);
+        store
+            .dispatch(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("cleanUpInactiveTabsAfterMinutes", 60.0),
+                from_sync: false,
+            })
+            .expect("settings");
+        let later = now_ms() + 2 * HOUR;
+        let timer = start_on(&world.app, Box::new(move || later)).unwrap();
+        eventually("the other old tabs to be cleaned up by the timer", || {
+            world.pump();
+            !listed(left) && !listed(read)
+        });
+        assert!(listed(written), "the timer keeps the typed text");
+        drop(timer);
+
+        store
+            .dispatch(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("cleanUpInactiveTabsAfterMinutes", 0.0001),
+                from_sync: false,
+            })
+            .expect("settings");
+        std::thread::sleep(Duration::from_millis(50));
+        clean_up_now(&*world.app, &window);
+        world.pump();
+        assert!(listed(written), "so does Clean Up Tabs");
+        world.app.webkit_services_committed(written);
+        clean_up_now(&*world.app, &window);
+        world.pump();
+        assert!(!listed(written), "a page left behind holds no text");
+    }
+
+    #[test]
     fn a_tab_with_typed_text_outlives_every_clean_up() {
         use ardia_ui::sidebar::clean_up_upsell::{UNDO_PREFIX, can_undo, clean_up_now};
 
@@ -506,7 +563,7 @@ mod tests {
             (OsKind::Linux, 60),
         ] {
             assert_eq!(
-                sleep_until_due(os, 3 * HOUR, HOUR),
+                sleep_until_due(HostCapabilities::for_os(os), 3 * HOUR, HOUR),
                 Duration::from_secs(seconds)
             );
         }

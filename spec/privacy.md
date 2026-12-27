@@ -105,8 +105,7 @@ document. The Incognito rules below are the same.
   favicon database. Every icon drawn inside a private window uses it, including the rows (bookmarks, history) that
   name a regular profile. The answers stay in that window's own icon cache, which leaves with the window, and never
   enter the regular profiles' caches. On Windows, until its engine has the call (#3881), the read falls back to `ac_favicons_get`
-  and still marks the icon used, as on main, so private windows there keep their icons. `packages/ardiacore/scripts/favicon-peek-check.mjs` checks on a hidden instance that the regular
-  profile's `Favicons` file keeps its size, modification time and `last_requested`.
+  and still marks the icon used, as on main, so private windows there keep their icons.
 - A private window's own icons, and the themes and accents worked out from them, leave Ardia's icon caches when it
   closes, even an icon that already left the cache before; a theme or accent asked for one after the close is never
   requested. The native process-wide image caches (the Mac's icon cache of images Chromium reported, artwork, the
@@ -136,8 +135,28 @@ document. The Incognito rules below are the same.
     it was on (#15905, #15906).
   - Pages an extension deletes, or that are deleted in Chromium's own settings (#15907).
   - The Back list of a closed WebKit tab when a single page is deleted (#15908).
-  - The addresses in the list of downloads (#15934).
   - A page deleted on another device that this computer's own history doesn't know (#15996).
+
+### Downloads when history is cleared
+
+- Clearing history on the desktop (Clear Browsing Data or `history.clear`) also removes the addresses of the profile's
+  downloads that started in the chosen time, from Ardia's list and from Chromium's (#15934). The rows and the downloaded
+  files stay. Such a row shows no site and can't copy its link.
+- A download that is still running goes on. Its address leaves Ardia's list at once and Chromium's when it ends. If
+  Chromium can't remove a record, Ardia asks again each time it reads Chromium's list.
+- Not covered: removing single pages from the history leaves downloads as they are, and the "where from" note macOS and
+  Windows keep on a downloaded file stays with the file.
+
+### Tab snapshots kept on this computer
+
+These are the rules for keeping a picture of each visible tab, so the first frame after launch can show it before Chromium starts
+(`crates/ardia-state/src/tab_snapshots.rs`). No build stores one yet (#17732).
+The pictures never leave the computer. They go in `tab-snapshots` in the data folder, readable only by the user's account on macOS and Linux.
+They are not encrypted, like the session and history files beside them.
+
+- Never kept: anything from an Incognito profile or window, any address that isn't `http` or `https` (`file:`, `chrome://`, `ardia://`, extension pages), and pages flagged as sensitive.
+- A file's name is a hash of its tab, profile and address, so a tab that has moved on never finds its old picture.
+- A cut, damaged or swapped file is refused.
 
 ## Which crashes an instance may send
 

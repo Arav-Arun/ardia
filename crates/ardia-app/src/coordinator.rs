@@ -22,18 +22,17 @@ use crate::maps::ProfileOwner;
 
 mod bridge;
 mod closing;
-#[cfg(any(unix, windows))]
-mod control_socket;
-#[cfg(not(any(unix, windows)))]
-#[path = "coordinator/no_control_socket.rs"]
 mod control_socket;
 mod dispatch;
 mod effects;
+mod engine_removals;
 mod home;
 mod host_commands;
 mod launch;
+pub(crate) mod leaving;
 mod links;
 mod new_tab;
+mod plugin_removal;
 mod profile_waits;
 use crate::platform::coordinator_platform as platform;
 mod pump;
@@ -189,6 +188,7 @@ pub struct AppCoordinator {
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) session_ending: AtomicBool,
     pub(crate) quit_attempt: Mutex<Option<QuitAttempt>>,
+    extras_stop: crate::quit_stops::OneStopAtATime,
     download_quit_holds: Mutex<HashMap<u64, DownloadQuitHold>>,
     pub(crate) system_quit: Mutex<crate::system_quit::SystemQuit>,
     quit_cancels_applied: AtomicU64,
@@ -324,6 +324,7 @@ impl AppCoordinator {
             shutting_down,
             session_ending: AtomicBool::new(false),
             quit_attempt: Mutex::new(None),
+            extras_stop: crate::quit_stops::OneStopAtATime::default(),
             download_quit_holds: Mutex::new(HashMap::new()),
             system_quit: Mutex::new(crate::system_quit::SystemQuit::default()),
             quit_cancels_applied: AtomicU64::new(0),

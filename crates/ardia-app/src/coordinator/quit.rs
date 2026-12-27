@@ -1,9 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{AppCoordinator, QuitAttempt, ShellEffect};
+use extras::quit_limits;
 
 static QUIT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
+mod extras;
 pub(crate) mod saving;
 mod updates;
 #[cfg(windows)]
@@ -29,36 +31,22 @@ impl AppCoordinator {
 
     pub fn begin_shutdown_with_a_drain_to_follow(&self) -> bool {
         self.hold_for_quit();
-        let deadline = std::time::Instant::now() + crate::sync_engine::QUIT_WAIT;
-        let stopped = crate::sync_engine::ui_bridge::stop_with_another_to_follow_by(self, deadline);
-        self.stop_extras();
+        let (sync_by, extras_by) = quit_limits(crate::sync_engine::QUIT_WAIT);
+        let stopped = crate::sync_engine::ui_bridge::stop_with_another_to_follow_by(self, sync_by);
+        self.stop_extras_by(extras_by);
         stopped.succeeded
     }
 
     pub fn begin_shutdown_within(&self, sync_wait: std::time::Duration) -> bool {
         self.hold_for_quit();
-        self.finish_shutdown_by(std::time::Instant::now() + sync_wait)
-    }
-
-    pub fn finish_shutdown_by(&self, deadline: std::time::Instant) -> bool {
-        let sync_settled = self.stop_sync_by(deadline);
-        self.stop_extras();
+        let (sync_by, extras_by) = quit_limits(sync_wait);
+        let sync_settled = self.stop_sync_by(sync_by);
+        self.stop_extras_by(extras_by);
         sync_settled.succeeded
     }
 
     pub fn stop_sync_by(&self, deadline: std::time::Instant) -> ardia_state::settled::Settled {
         crate::sync_engine::ui_bridge::shutdown_by(self, deadline)
-    }
-
-    pub fn stop_extras(&self) {
-        crate::config_theme::stop();
-        let scripts = self.user_scripts.lock().take();
-        if let Some(scripts) = scripts {
-            scripts.stop();
-        }
-        self.retire_plugins_v3();
-        self.plugin_ui.disconnect();
-        self.stop_control_socket();
     }
 
     pub fn request_quit(&self) {
@@ -103,8 +91,27 @@ impl AppCoordinator {
         }
         if fresh {
             self.drop_held_update_if(|held_for, _| held_for != id, "a new quit began");
+            crate::updater::drop_install_queued_on_a_check();
+        } else {
+            self.show_open_quit_question();
         }
         fresh.then_some(id)
+    }
+
+    fn show_open_quit_question(&self) {
+        let Some(attempt) = *self.quit_attempt.lock() else {
+            return;
+        };
+        let open = if attempt.handed_to_engine {
+            let asked = self.bridge.lock().prompts.quitting_downloads();
+            self.engine()
+                .is_some_and(|engine| asked.iter().any(|key| engine.events().has_open_prompt(key)))
+        } else {
+            attempt.update_hold_until.is_none()
+        };
+        if open {
+            self.effect(ShellEffect::ComeForwardToAsk);
+        }
     }
 
     pub(crate) fn mark_quit_relaunches(&self) {
@@ -373,6 +380,7 @@ impl AppCoordinator {
         self.take_quit_attempt(|attempt| attempt.handed_to_engine);
         self.download_quit_holds.lock().clear();
         self.shutting_down.store(false, Ordering::Release);
+        crate::updater::drop_install_queued_on_a_check();
         crate::gpu_access::resume(self);
         self.hidden_wake();
         self.wake_lifecycle();

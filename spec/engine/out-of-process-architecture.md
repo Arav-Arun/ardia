@@ -196,15 +196,28 @@ any live ─Shutdown─▶ Stopping ─Exited or Tick(grace)─▶ Kill ─▶ S
   `stable_after_ms` of uninterrupted life the consecutive count resets; after `max_consecutive_restarts` crashes in a
   row the supervisor stops in `Failed` and the UI shows the engine error page instead of a restart storm.
 - Epochs never wrap: `EngineEpoch::next` is checked, and exhaustion is `Failed`.
+- Every loss is counted in `usage_counts` when sharing is on (`health.rs`, `crates/ardia-telemetry/src/engine_process.rs`):
+  `engine_process_crashes`, `_hangs`, `_startup_timeouts` or `_spawn_failures` for the cause, and
+  `engine_process_restarts` or `_restarts_given_up` for what the supervisor did next. A requested shutdown counts
+  nothing. They are counts only, with no URL, title or free text.
 - `Stopped` and `Failed` are terminal: no input spawns again.
 
-The OS adapter (`process.rs`) makes teardown total:
+The OS adapters (`process/unix.rs`, `process/windows.rs`) make teardown total:
 
-| OS | Phase 1 | Phase 3 |
-|---|---|---|
-| macOS | engine is its own process group (`process_group(0)`); teardown is `kill(-pgid, SIGKILL)` then `waitpid` | `kqueue` `EVFILT_PROC NOTE_EXIT` instead of polling `try_wait`; the engine watches the shell's pid the same way and exits with it |
-| Linux | same process group teardown | `pidfd_open` + `poll` for exit; `PR_SET_PDEATHSIG(SIGKILL)` in the child so a `SIGKILL`ed shell takes the engine with it |
-| Windows | a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; teardown is `TerminateJobObject` then `WaitForSingleObject` | the job handle is the only owner, so a crashed shell's handle close kills the whole tree |
+| OS | Teardown | Engine exit | Shell death |
+|---|---|---|---|
+| macOS | the engine is its own process group (`process_group(0)`); `kill(-pgid, SIGKILL)` then `waitpid` | `kqueue` with `EVFILT_PROC` and `NOTE_EXIT` | the engine watches its parent pid the same way from a thread of its own (`end_with_the_parent`) and kills its process group |
+| Linux | same process group teardown | `pidfd_open` and `poll` | `PR_SET_PDEATHSIG(SIGKILL)`, set in the child before `exec` (`spawn_ending_with_this_process`) |
+| Windows | `TerminateJobObject` then `WaitForSingleObject` | `WaitForSingleObject` on a duplicate of the process handle | the shell holds the only handle to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so its death closes the job and kills the tree |
+
+The exit watch and the parent-death calls live in `ardia_platform::process`. One thread per engine waits for that engine's exit and unparks the thread that spawned it, so the supervisor learns of a
+crash at once and makes no system call per tick. It doesn't reap: the pid stays reserved until teardown has signalled
+the group, so the signal can't reach a process that took the pid over. If the native watch can't be opened (a Linux
+kernel before 5.3 has no `pidfd_open`), the thread blocks in `waitid` with `WNOWAIT` instead, which doesn't reap either.
+
+Linux sends the parent-death signal when the *thread* that started the engine ends, not only the process. That is why
+the supervisor thread itself calls `EngineProcess::spawn` and outlives every engine it starts; never spawn an engine
+from a short-lived thread.
 
 `EngineProcess` reaps its child in `kill_tree` and again in `Drop`, so no engine outlives an `EngineHost`, and no
 zombie survives a restart. The engine also exits on EOF from the shell's channel, which covers a shell crash while
@@ -263,7 +276,8 @@ model of the slot's `Vec` passed 6 GB at two steps, so a bounded harness for it 
    handling in the engine; consent-gated restart and hang counts in `ardia-telemetry`.
 4. **Flip and delete.** Out-of-process becomes the default on all three desktop OSes after a nightly cycle with the
    perf gate green; the in-process `ArdiaAppStart` path, `attached_*_application` and the engine-owned message pump
-   integration are deleted.
+   integration are deleted, with the patches that only served them
+   ([headless-patch-retirement.md](headless-patch-retirement.md)).
 
 Each step ships on its own and can be reverted alone.
 

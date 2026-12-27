@@ -562,6 +562,9 @@ pub enum Action {
     RemoveDownload {
         id: String,
     },
+    RemoveDownloads {
+        ids: Vec<crate::ids::DownloadId>,
+    },
     NoteEngineDownloadsListed(crate::downloads::EngineListing),
     ForgetEngineRemovals {
         ids: Vec<String>,
@@ -569,6 +572,13 @@ pub enum Action {
     ClearDownloads {
         window: Option<WindowId>,
     },
+    ClearDownloadAddresses {
+        engine_profile: String,
+        since: Option<Millis>,
+        until: Option<Millis>,
+    },
+    KeepDownloadAddresses(String, Option<Millis>),
+    SettleDownloadAddresses(Vec<String>),
     RecordVisit {
         profile: ProfileId,
         url: String,

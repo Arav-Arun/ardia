@@ -1,6 +1,6 @@
 use crate::air_traffic::{AirTrafficConfig, LinkSource, OpenAs, RoutedBy};
 use crate::bookmarks::BookmarkTree;
-use crate::closed::{ClearedTabs, ClosedEntry, ClosedLists};
+use crate::closed::{ClearedTabs, ClosedEntry, ClosedLists, LeftHistory};
 use crate::downloads::DownloadList;
 use crate::groups::{self, Groups, TabGroup};
 use crate::history::History;
@@ -226,10 +226,11 @@ impl BrowserState {
 
     pub fn tabs_differ_only_in_page_details(&self, other: &BrowserState) -> bool {
         self.tabs.len() == other.tabs.len()
-            && other.tabs.iter().all(|(id, next)| {
-                self.tabs.get(id).is_some_and(|before| {
-                    Arc::ptr_eq(before, next) || before.differs_only_in_page_details(next)
-                })
+            && other.tabs.changed_ids(&self.tabs).iter().all(|id| {
+                self.tabs
+                    .get(id)
+                    .zip(other.tabs.get(id))
+                    .is_some_and(|(before, next)| before.differs_only_in_page_details(next))
             })
     }
 
@@ -423,6 +424,7 @@ impl BrowserState {
             .cleaned_tabs
             .retain(|c| !c.tab.profile_id.is_incognito());
         let keep_profile = |p: &str| profiles.contains_key(p);
+        discarded += closed.drop_left_histories(|row| !keep_profile(row.profile_id.as_str()));
         let unknown = data
             .parked_pins
             .keys()
@@ -472,11 +474,14 @@ impl BrowserState {
             ..BrowserState::default()
         };
         let state = state.placed_at_load(now);
+        let saved = Arc::clone(&state.closed);
         let state = match state.settings.on_launch() {
             OnLaunch::KeepWindowsAndTabs | OnLaunch::KeepTabsUnloaded => state,
             OnLaunch::StartFresh => state.closed_for_launch(now),
         };
-        (state.settled_at_load(now), discarded)
+        let mut state = state.settled_at_load(now);
+        crate::closed::settle_closed_tabs(&mut state, &saved);
+        (state, discarded)
     }
 
     fn closed_for_launch(mut self, now: Millis) -> BrowserState {
@@ -1248,6 +1253,7 @@ impl BrowserState {
                 .collect(),
         );
         out.extend(ProfileDataToDelete::entry(&self.persisted.data_to_delete));
+        out.extend(LeftHistory::entry(&self.closed.left_histories));
         out.insert("settings".into(), self.settings.to_value());
         out.insert("settingsMeta".into(), to_json(&*self.settings_meta));
         out.insert(

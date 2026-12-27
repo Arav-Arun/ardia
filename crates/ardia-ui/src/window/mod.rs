@@ -1,5 +1,6 @@
 pub(crate) mod active_switch;
 mod agent_mark;
+pub mod app_shortcuts;
 pub mod backdrop;
 pub mod backdrop_fallback;
 pub mod browser_window;
@@ -10,12 +11,16 @@ mod card_change;
 pub mod chrome;
 pub mod chrome_look;
 pub mod client_frame;
+pub mod close_question;
 pub mod command_home;
+mod command_panels;
 pub mod commands;
 mod control_pill_hide;
 pub mod dock_motion;
 pub mod dock_rails;
+mod drawn_pages;
 pub mod extension_new_tab_keys;
+mod extension_shortcut_keys;
 pub mod file_drop;
 pub mod forget;
 pub mod fresh_tab;
@@ -30,6 +35,7 @@ pub mod motion;
 pub mod native_views;
 pub mod new_tab_linger;
 pub mod ntp_reveal;
+pub mod opening_display;
 pub mod overlay_layers;
 pub mod overlay_stage;
 pub mod page_full_screen;
@@ -46,6 +52,7 @@ pub mod saved_frame;
 pub mod sidebar_peek;
 pub mod sidebar_press_away;
 pub mod slide_frames;
+pub(crate) mod swipe_done;
 pub mod swipe_overlay;
 pub mod swipe_tracker;
 pub mod switch_hold;
@@ -227,7 +234,7 @@ pub const fn floating_kind_on(platform: ardia_state::shortcuts::Platform) -> gpu
     crate::platform::floating_kind_for(platform)
 }
 
-const X11_COMPOSITOR: &str = "X11";
+pub const X11_COMPOSITOR: &str = "X11";
 pub const WAYLAND_COMPOSITOR: &str = "Wayland";
 
 pub fn little_ardia_kind(child_popup: bool, cx: &App) -> gpui::WindowKind {

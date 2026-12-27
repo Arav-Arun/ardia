@@ -58,6 +58,7 @@ pub enum ShellEffect {
     DismissQuitQuestion {
         attempt: u64,
     },
+    ComeForwardToAsk,
     PluginPageMenu(TabId),
     InstallMenu,
     Copy(String),
@@ -86,6 +87,9 @@ pub enum ShellEffect {
         window: WindowId,
         command: String,
         hold: u64,
+        pressed: Vec<String>,
+        is_repeat: bool,
+        key_hold: gpui::KeyHold,
     },
     AskControlPeer {
         question: crate::control_doorbell::Question,
