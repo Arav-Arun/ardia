@@ -6,10 +6,16 @@ fn told_when_a_message_comes(closes: bool, full: bool) -> Vec<(String, String)> 
     let url = url::Url::parse(&format!("ws://{}/", listener.local_addr().unwrap())).unwrap();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
         socket.send(tungstenite::Message::text("late")).unwrap();
         let _ = socket.close(None);
-        while socket.read().is_ok() {}
+        let ended = loop {
+            if let Err(ended) = socket.read() {
+                break ended;
+            }
+        };
+        assert!(!transient(&ended), "the connection stayed open: {ended}");
     });
     let plugin = Plugin::start();
     let control: Control = Arc::default();
@@ -41,6 +47,7 @@ fn told_when_a_message_comes(closes: bool, full: bool) -> Vec<(String, String)> 
         },
     );
     cut(&control);
+    assert!(control.stream.lock().is_none(), "nothing keeps it open");
     server.join().unwrap();
     let _ = plugin.release.send(());
     plugin.all_told()

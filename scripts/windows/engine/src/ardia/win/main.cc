@@ -9,16 +9,21 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "ardia/desktop/ac_desktop_host_core.h"
+#include "ardia/desktop/ac_desktop_launch_links.h"
+#include "ardia/desktop/ac_desktop_launch_policy.h"
 #include "ardia/desktop/ac_desktop_memory_policy.h"
 #include "ardia/desktop/ac_desktop_quit_stall.h"
+#include "ardia/linux/ac_linux_close_hooks.h"
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
 #include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
+#include "chrome/browser/ardia/ac_ipc_host.h"
 #include "ardia/win/api.h"
 #include "ardia/win/frame_view.h"
 #include "ardia/win/hooks.h"
@@ -40,6 +45,8 @@
 #include "base/base_switches.h"
 #include "base/callback_list.h"
 #include "base/command_line.h"
+#include "base/containers/span.h"
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -75,6 +82,13 @@
 #include "components/url_formatter/url_fixer.h"
 #include "content/public/common/content_switches.h"
 #include "media/base/media_switches.h"
+#include "ui/base/mojom/dialog_button.mojom.h"
+#include "ui/base/mojom/ui_base_types.mojom.h"
+#include "ui/base/ui_base_types.h"
+#include "ui/gfx/native_ui_types.h"
+#include "ui/views/controls/message_box_view.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/window/dialog_delegate.h"
 #include "url/gurl.h"
 
 extern void (*g_ardia_linux_page_host_binder)(
@@ -217,6 +231,7 @@ void AddDiskCacheSizeSwitch(base::CommandLine* command_line) {
 
 constexpr const char* kSwitchesThatOpenTheProfile[] = {
     "allow-insecure-localhost",
+    "ardia-out-of-process-engine",
     "auto-open-devtools-for-tabs",
     "custom-devtools-frontend",
     "devtools-flags",
@@ -337,16 +352,29 @@ void DecideTestGate(base::CommandLine* command_line) {
   }
 }
 
+void KeepCoveredPagesDrawing(base::CommandLine* command_line) {
+  if (!launch_features::InstanceFlag(
+          base::WideToUTF8(Environment(L"ARDIA_INSTANCE")), "allowOcclusion")) {
+    command_line->AppendSwitch(
+        switches::kDisableBackgroundingOccludedWindowsForTesting);
+  }
+}
+
 void AddLaunchSwitches(base::CommandLine* command_line) {
   command_line->AppendSwitch(switches::kNoStartupWindow);
   command_line->AppendSwitch(switches::kNoFirstRun);
   command_line->AppendSwitch(switches::kNoDefaultBrowserCheck);
   command_line->AppendSwitch(switches::kHideCrashRestoreBubble);
   command_line->AppendSwitch("keep-old-history");
+  if (!command_line->HasSwitch(switches::kProfileDirectory)) {
+    command_line->AppendSwitchASCII(switches::kProfileDirectory, "Default");
+  }
   AddFeatures(command_line, switches::kDisableFeatures,
-              "CalculateNativeWinOcclusion,SettingsGlowupJourneys");
+              "SettingsGlowupJourneys");
   AddDefaultDisabledFeatures(command_line,
                              ardia_win::launch_features::kFrozenTabMemoryPoll);
+  AddDefaultDisabledFeatures(command_line,
+                             ardia_win::launch_features::kApprovalDebugging);
   AddFeatures(command_line, switches::kEnableFeatures, "WebContentsDiscard");
   AddDiskCacheSizeSwitch(command_line);
   if (!command_line->HasSwitch("energy-saver-fps-limit")) {
@@ -358,6 +386,7 @@ void AddLaunchSwitches(base::CommandLine* command_line) {
                             ardia_win::launch_features::kCanvas2dDeferredFlush);
   AddDefaultEnabledFeatures(command_line,
                             ardia_win::launch_features::kRustParsers);
+  ardia::desktop_launch::Apply(command_line, AddDefaultDisabledFeatures);
   ardia::desktop_memory::Apply(command_line, AddDefaultDisabledFeatures);
   std::wstring data_dir = Environment(L"ARDIA_DATA_DIR");
   while (!data_dir.empty() &&
@@ -371,6 +400,7 @@ void AddLaunchSwitches(base::CommandLine* command_line) {
   }
   if (IsBackgroundLaunch()) {
     command_line->AppendSwitch(ardiacore::kBackgroundSwitch);
+    KeepCoveredPagesDrawing(command_line);
     command_line->AppendSwitch(switches::kMuteAudio);
     command_line->AppendSwitch(switches::kUseFakeDeviceForMediaStream);
   }
@@ -542,13 +572,29 @@ void ShowStartFailureAndQuit(const std::wstring& reason,
   QuitApp();
 }
 
-void FailStart(const std::wstring& reason,
-               const std::wstring& advice = start_failure::kInstallAgain) {
-  MarkStartSettled();
+void FailStart(start_failure::Kind kind,
+               int64_t code,
+               const std::wstring& reason) {
+  MarkStartSettledBeforeQuit();
+  const std::wstring data_dir = AppDataDirectory();
+  if (!data_dir.empty()) {
+    base::File record(
+        base::FilePath(data_dir).Append(start_failure::kRecordFile),
+        base::File::FLAG_CREATE | base::File::FLAG_WRITE |
+            base::File::FLAG_WIN_EXCLUSIVE_READ);
+    if (!record.IsValid() ||
+        !record.WriteAtCurrentPosAndCheck(
+            base::as_byte_span(start_failure::Record(kind, code)))) {
+      WriteLaunchLog(
+          "this failed start isn't saved: an earlier one waits to be read, or "
+          "the file can't be written");
+    }
+  }
   LOG(ERROR) << "Ardia: the app did not start: " << base::WideToUTF8(reason);
   WriteLaunchLog("app start failed: " + base::WideToUTF8(reason));
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(&ShowStartFailureAndQuit, reason, advice));
+      FROM_HERE, base::BindOnce(&ShowStartFailureAndQuit, reason,
+                                start_failure::Advice(kind, code)));
 }
 
 std::wstring AppRefusal(HMODULE module, int result) {
@@ -573,6 +619,20 @@ std::wstring AppRefusal(HMODULE module, int result) {
   return reason + L" (code " + std::to_wstring(result) + L").";
 }
 
+struct RecoveryNotice {
+  views::DialogDelegate delegate;
+  std::unique_ptr<views::Widget> widget;
+};
+
+std::unique_ptr<RecoveryNotice>& OpenRecoveryNotice() {
+  static base::NoDestructor<std::unique_ptr<RecoveryNotice>> notice;
+  return *notice;
+}
+
+void CloseRecoveryNotice(views::Widget::ClosedReason) {
+  OpenRecoveryNotice().reset();
+}
+
 void ShowRecoveryNotice(const std::wstring& folder) {
   if (IsBackgroundLaunch()) {
     return;
@@ -582,8 +642,21 @@ void ShowRecoveryNotice(const std::wstring& folder) {
       L"without your last session.\n\nYour bookmarks, history and "
       L"passwords are untouched. The session it set aside is in " +
       folder + L".";
-  ::MessageBoxW(nullptr, text.c_str(), L"Ardia",
-                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+  auto& notice = OpenRecoveryNotice();
+  notice = std::make_unique<RecoveryNotice>();
+  views::DialogDelegate& delegate = notice->delegate;
+  delegate.SetOwnershipOfNewWidget(
+      views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  delegate.SetTitle(u"Ardia");
+  delegate.SetModalType(ui::mojom::ModalType::kNone);
+  delegate.SetButtons(static_cast<int>(ui::mojom::DialogButton::kOk));
+  delegate.SetContentsView(
+      std::make_unique<views::MessageBoxView>(base::WideToUTF16(text)));
+  notice->widget.reset(views::DialogDelegate::CreateDialogWidget(
+      &delegate, gfx::NativeWindow(), gfx::NativeView()));
+  notice->widget->MakeCloseSynchronous(base::BindOnce(&CloseRecoveryNotice));
+  notice->widget->SetZOrderLevel(ui::ZOrderLevel::kFloatingWindow);
+  notice->widget->ShowInactive();
 }
 
 void ClaimGuardUntilOwned(int attempts_left) {
@@ -608,8 +681,8 @@ bool StartApp() {
                    : ::LoadLibraryExW(path.c_str(), nullptr, load_flags);
   if (!app.module) {
     const DWORD error = path.empty() ? ERROR_MOD_NOT_FOUND : ::GetLastError();
-    FailStart(start_failure::LibraryReason(error),
-              start_failure::LibraryAdvice(error));
+    FailStart(start_failure::Kind::kLibrary, error,
+              start_failure::LibraryReason(error));
     return false;
   }
   auto start = reinterpret_cast<ArdiaAppStartFunction>(
@@ -621,12 +694,14 @@ bool StartApp() {
   app.stop = reinterpret_cast<ArdiaAppStopFunction>(
       ::GetProcAddress(app.module, ARDIA_APP_STOP_SYMBOL));
   if (!start) {
-    FailStart(L"Ardia's app library doesn't match its engine.");
+    FailStart(start_failure::Kind::kMismatch, 0,
+              L"Ardia's app library doesn't match its engine.");
     return false;
   }
   const uint32_t app_abi = abi_version ? abi_version() : 1u;
   if (app_abi < ARDIA_ENGINE_API_MIN_VERSION) {
-    FailStart(L"Ardia's app library doesn't match its engine.");
+    FailStart(start_failure::Kind::kMismatch, 0,
+              L"Ardia's app library doesn't match its engine.");
     return false;
   }
   std::wstring traced = Environment(L"ARDIA_INPUT_TRACE");
@@ -637,7 +712,8 @@ bool StartApp() {
   const int32_t result = start(app_abi == 1u ? EngineApiV1() : EngineApi());
   if (result != ARDIA_APP_START_OK) {
     FinishApiStart(false);
-    FailStart(AppRefusal(app.module, result));
+    FailStart(start_failure::Kind::kRefused, result,
+              AppRefusal(app.module, result));
     return false;
   }
   FinishApiStart(true);
@@ -682,11 +758,15 @@ class MainParts : public ChromeBrowserMainExtraParts {
     ardia::InstallCliConsoleRing();
     ardia::InstallCliNetworkRing();
     WatchEngineEvents();
+    if (ardia::StartIpcHost(base::BindOnce(&QuitApp))) {
+      MarkStartSettledOnWorker();
+      return;
+    }
     if (!StartApp()) {
       return;
     }
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE, base::BindOnce(&MarkStartSettled),
+        FROM_HERE, base::BindOnce(&MarkStartSettledOnWorker),
         base::Seconds(kStartSettlesAfterSeconds));
     const std::wstring recovered = GuardFacts().recovered_to;
     if (!recovered.empty()) {
@@ -696,6 +776,7 @@ class MainParts : public ChromeBrowserMainExtraParts {
   }
 
   void PostMainMessageLoopRun() override {
+    OpenRecoveryNotice().reset();
     MarkExiting();
     StopApp();
     KeepAlive().reset();
@@ -867,6 +948,8 @@ void RelaunchIntoWebUIProfile() {
 
 void InstallWinAgentHooks() {
   g_ardia_win_raise_low_threads = &RaiseLowThreadsForShutdown;
+  g_ardia_win_keep_threads_raised = &KeepThreadsRaisedWhileQuitting;
+  g_ardia_win_io_thread_ends = &RaiseHelpersIfTheIoThreadIsStuck;
   ardia::InstallCliTabInterceptors();
   ardia::InstallCliVisibleTabs();
   ardia::desktop::SkipAutomationTabsInTabRestore();
@@ -911,10 +994,10 @@ void BeforeWebUIChromeMain(base::CommandLine* command_line) {
   command_line->AppendSwitch(switches::kNoFirstRun);
   command_line->AppendSwitch(switches::kNoDefaultBrowserCheck);
   command_line->AppendSwitch(switches::kHideCrashRestoreBubble);
-  AddFeatures(command_line, switches::kDisableFeatures,
-              "CalculateNativeWinOcclusion");
   AddDefaultDisabledFeatures(command_line,
                              ardia_win::launch_features::kFrozenTabMemoryPoll);
+  AddDefaultDisabledFeatures(command_line,
+                             ardia_win::launch_features::kApprovalDebugging);
   AddDiskCacheSizeSwitch(command_line);
   if (!command_line->HasSwitch("energy-saver-fps-limit")) {
     command_line->AppendSwitchASCII("energy-saver-fps-limit", "9001");
@@ -925,9 +1008,11 @@ void BeforeWebUIChromeMain(base::CommandLine* command_line) {
                             ardia_win::launch_features::kCanvas2dDeferredFlush);
   AddDefaultEnabledFeatures(command_line,
                             ardia_win::launch_features::kRustParsers);
+  ardia::desktop_launch::Apply(command_line, AddDefaultDisabledFeatures);
   ardia::desktop_memory::Apply(command_line, AddDefaultDisabledFeatures);
   if (IsBackgroundLaunch()) {
     command_line->AppendSwitch(ardiacore::kBackgroundSwitch);
+    KeepCoveredPagesDrawing(command_line);
     command_line->AppendSwitch(switches::kMuteAudio);
   }
   g_ardia_win_add_main_parts = &AddWebUIMainParts;
@@ -943,17 +1028,24 @@ bool KeepsWindowWithoutTabs(const BrowserWindowInterface* browser) {
 bool Relaunched(const base::CommandLine& command_line,
                 const base::FilePath& cur_dir) {
   ClearExiting();
-  base::ListValue urls;
+  std::vector<std::string> arguments;
+  std::vector<std::string> read_as;
   for (const base::CommandLine::StringType& argument :
        command_line.GetArgs()) {
-    GURL url(base::WideToUTF8(argument));
+    arguments.push_back(base::WideToUTF8(argument));
+    GURL url(arguments.back());
     if (!url.is_valid()) {
       url = url_formatter::FixupRelativeFile(cur_dir,
                                              base::FilePath(argument));
     }
-    if (url.is_valid() && (url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile())) {
-      urls.Append(url.spec());
-    }
+    const bool opens =
+        url.is_valid() && (url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile());
+    read_as.push_back(opens ? url.spec() : std::string());
+  }
+  base::ListValue urls;
+  for (const std::string& link :
+       ardia::desktop_launch_links::InLaunchOrder(arguments, read_as)) {
+    urls.Append(link);
   }
   base::DictValue payload;
   payload.Set("urls", std::move(urls));
@@ -1005,7 +1097,8 @@ void BeforeChromeMain() {
     return;
   }
   if (command_line->HasSwitch(kHeadlessSwitch) ||
-      !install_static::ReactNativeAppLibraryBesideExe()) {
+      (!ardiacore::OutOfProcessEngine() &&
+       !install_static::ReactNativeAppLibraryBesideExe())) {
     return;
   }
   std::wstring data_dir = Environment(L"ARDIA_DATA_DIR");
@@ -1031,7 +1124,7 @@ void AfterChromeMain(int exit_code) {
   if (!g_ardia_win_add_main_parts) {
     return;
   }
-  RaiseLowThreadsForShutdown();
+  RaiseLowThreadsUntilNoneIsLeft();
   base::Process::TerminateCurrentProcessImmediately(
       exit_code != 0 ? exit_code : RequestedExitCode());
 }
@@ -1075,8 +1168,6 @@ std::unique_ptr<ardia::desktop::CommittedQuitWatch>& QuitWatch() {
   return *watch;
 }
 
-constexpr bool kWindowsAsksAboutDownloadsItself = false;
-
 base::TimeTicks& QuitStallChecked() {
   static base::TimeTicks checked;
   return checked;
@@ -1087,6 +1178,7 @@ void QuitWasCancelled() {
     return;
   }
   QuitPending() = false;
+  ardia::SetLinuxQuitAsksAboutDownloads(false);
   QuitStillGoingWatch().Stop();
   QuitStall().Stop();
   QuitWatch().reset();
@@ -1115,8 +1207,9 @@ void CheckQuitStillGoing() {
   const int64_t elapsed_ms =
       (now - std::exchange(QuitStallChecked(), now)).InMilliseconds();
   if (!QuitWatch() ||
-      !QuitStall().Advance(elapsed_ms,
-                           QuitWatch()->Read(kWindowsAsksAboutDownloadsItself))) {
+      !QuitStall().Advance(
+          elapsed_ms,
+          QuitWatch()->Read(ardia::LinuxQuitAsksAboutDownloads()))) {
     return;
   }
   QuitWatch().reset();
@@ -1136,7 +1229,7 @@ void WatchQuitCancelled() {
   QuitPending() = true;
   QuitStallChecked() = base::TimeTicks::Now();
   QuitWatch() = std::make_unique<ardia::desktop::CommittedQuitWatch>();
-  QuitStall().Commit(QuitWatch()->Read(kWindowsAsksAboutDownloadsItself));
+  QuitStall().Commit(QuitWatch()->Read(ardia::LinuxQuitAsksAboutDownloads()));
   QuitStillGoingWatch().Start(FROM_HERE, kQuitCheckEvery,
                               base::BindRepeating(&CheckQuitStillGoing));
 }
@@ -1145,11 +1238,16 @@ void WatchQuitCancelled() {
 
 void QuitApp() {
   MarkExiting();
-  MarkStartSettled();
+  MarkStartSettledBeforeQuit();
   WatchQuitCancelled();
   KeepAlive().reset();
   ChromeDevToolsManagerDelegate::AllowBrowserToClose();
   chrome::CloseAllBrowsersAndQuit();
+}
+
+void QuitAppAfterItAsked() {
+  ardia::SetLinuxQuitAsksAboutDownloads(true);
+  QuitApp();
 }
 
 void QuitAppWithExitCode(int exit_code) {

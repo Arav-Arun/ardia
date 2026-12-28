@@ -8,6 +8,12 @@ use ardia_platform::process::{end_with_the_parent, spawn_ending_with_this_proces
 
 use super::{COMMAND_BUFFER_BYTES, EngineChannel};
 
+#[path = "unix/handles.rs"]
+pub mod handles;
+#[cfg(test)]
+#[path = "unix/tests.rs"]
+mod tests;
+
 pub(super) struct Tree;
 
 pub(super) fn spawn(mut command: Command) -> io::Result<(Child, Tree, EngineChannel)> {
@@ -60,7 +66,10 @@ fn bound_buffer(socket: &impl AsRawFd, option: libc::c_int) -> io::Result<()> {
 }
 
 impl Tree {
-    pub(super) fn signal(&self, child: &mut Child) -> io::Result<()> {
+    pub(super) fn signal(&self, child: &mut Child, reaped: bool) -> io::Result<()> {
+        if reaped {
+            return Ok(());
+        }
         let Ok(group) = libc::pid_t::try_from(child.id()) else {
             return child.kill();
         };
@@ -72,5 +81,11 @@ impl Tree {
             return Ok(());
         }
         child.kill().map_err(|_| error)
+    }
+
+    pub(super) fn is_empty(&self, leader: &Child) -> io::Result<bool> {
+        let group = libc::pid_t::try_from(leader.id()).map_err(io::Error::other)?;
+        let found = unsafe { libc::kill(-group, 0) } == 0;
+        Ok(!found && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
     }
 }

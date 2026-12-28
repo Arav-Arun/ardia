@@ -3,6 +3,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 
+pub(crate) const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+pub(crate) const RECEIVE_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+
 pub(crate) struct ExitWatch {
     pidfd: OwnedFd,
 }

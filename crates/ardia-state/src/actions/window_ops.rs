@@ -1104,6 +1104,7 @@ impl Tx<'_> {
         let carried = self.groups_held_by(tabs);
         let mut shown: Vec<TabId> = Vec::new();
         for tab in tabs {
+            self.part_split_half(tab);
             let t = self.require_listed_tab(tab)?;
             let mirrored = (crate::tab_share::shares_tabs(self.s)
                 || self.s.in_pinned_container(tab.as_str()))
@@ -1156,21 +1157,12 @@ impl Tx<'_> {
         focus: bool,
     ) -> (WindowId, ProfileId) {
         let id = self.ids.window();
-        let focused = (kind != WindowKind::LittleArdia)
-            .then(|| self.s.focus_order.first())
-            .flatten()
-            .and_then(|f| self.s.windows.get(f))
-            .map(|w| {
-                if w.profile_id.is_incognito() {
-                    w.profile_id.incognito_original()
-                } else {
-                    w.profile_id.clone()
-                }
-            });
-        let base = profile
-            .or(focused)
-            .filter(|p| self.s.profiles.contains_key(p))
-            .unwrap_or_else(|| self.s.last_active_profile());
+        let base = match profile {
+            None if kind != WindowKind::LittleArdia => self.s.new_window_profile(),
+            named => named
+                .filter(|p| self.s.profiles.contains_key(p))
+                .unwrap_or_else(|| self.s.last_active_profile()),
+        };
         if focus && kind != WindowKind::LittleArdia {
             self.s.last_profile_id = Some(base.clone());
         }

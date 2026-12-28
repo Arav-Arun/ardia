@@ -3,6 +3,9 @@ use std::process::{Child, Command};
 
 use crate::native::process as native;
 
+pub const SEND_HANDLES_FLAGS: libc::c_int = native::SEND_FLAGS;
+pub const RECEIVE_HANDLES_FLAGS: libc::c_int = native::RECEIVE_FLAGS;
+
 pub struct ExitWatch(Watch);
 
 enum Watch {

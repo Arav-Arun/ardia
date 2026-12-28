@@ -10,7 +10,7 @@ pub trait SnapshotDisk {
     fn read(&self, name: &str, max_bytes: usize) -> Option<Arc<[u8]>>;
     fn write(&mut self, name: &str, picture: &[u8]) -> bool;
     fn remove(&mut self, name: &str) -> bool;
-    fn sweep(&mut self, keep: &[String]);
+    fn sweep(&mut self, keep: &[String]) -> bool;
 }
 
 fn digest(name: &str, picture: &[u8]) -> [u8; 32] {
@@ -43,6 +43,9 @@ impl SnapshotDisk for SnapshotFolder {
     }
 
     fn write(&mut self, name: &str, picture: &[u8]) -> bool {
+        if picture.is_empty() {
+            return false;
+        }
         let digest = digest(name, picture);
         let bytes = [MAGIC_AND_VERSION.as_slice(), &digest, picture].concat();
         self.0.write_atomic(name, &bytes).is_ok()
@@ -52,14 +55,18 @@ impl SnapshotDisk for SnapshotFolder {
         matches!(self.0.remove(name), Ok(_) | Err(PersistError::Fenced))
     }
 
-    fn sweep(&mut self, keep: &[String]) {
-        let _ = self.0.fence().commit(|| {
-            for entry in std::fs::read_dir(self.0.root())?.flatten() {
-                if !keep.iter().any(|name| entry.file_name() == name.as_str()) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+    fn sweep(&mut self, keep: &[String]) -> bool {
+        let root = self.0.root();
+        let swept = self.0.fence().commit(|| {
+            let mut gone = true;
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let stays = entry.file_type()?.is_dir()
+                    || keep.iter().any(|name| entry.file_name() == name.as_str());
+                gone &= stays || std::fs::remove_file(entry.path()).is_ok();
             }
-            Ok(())
+            Ok(gone)
         });
+        swept.unwrap_or(!root.exists())
     }
 }

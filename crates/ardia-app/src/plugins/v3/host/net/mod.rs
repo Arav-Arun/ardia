@@ -176,7 +176,7 @@ impl Open {
 
 fn cut(control: &Control) {
     control.canceled.store(true, Ordering::Release);
-    if let Some(stream) = control.stream.lock().as_ref() {
+    if let Some(stream) = control.stream.lock().take() {
         let _ = stream.shutdown(Shutdown::Both);
     }
 }

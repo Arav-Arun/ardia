@@ -59,16 +59,7 @@ pub(crate) fn decode_dragged_contents(contents: DraggedContents) -> Option<Dropp
             paths.into_iter().collect(),
         )));
     }
-    let items = ExternalItems {
-        paths: Vec::new(),
-        urls: web_urls
-            .into_iter()
-            .map(|url| url.trim().to_owned())
-            .filter(|url| !url.is_empty())
-            .collect(),
-        text: text.filter(|text| !text.is_empty()),
-    };
-    (!items.is_empty()).then_some(DroppedPayload::Items(items))
+    ExternalItems::from_drag(web_urls, text).map(DroppedPayload::Items)
 }
 
 pub(super) fn dragged_types() -> Retained<NSArray<NSString>> {
@@ -414,7 +405,9 @@ fn activate_for_drop(this: &AnyObject) {
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
         let window: *mut AnyObject = msg_send![this, window];
         if !window.is_null() {
-            let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+            super::keyboard_holder::show_in_front_with_keyboard(
+                &*window.cast::<objc2_app_kit::NSWindow>(),
+            );
         }
     }
 }

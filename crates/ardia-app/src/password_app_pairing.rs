@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use ardia_engine::{EngineProfileId, EngineTabId, ExtensionInstallPrompt, ServiceEvent};
 use ardia_state::platform::PlatformProfile;
+use ardia_state::platform_copy::password_app_pairing_steps;
 use ardia_state::windows::{Toast, ToastKind};
 use ardia_state::{Action, BrowserState, ProfileId, WindowId};
 use ardia_ui::host_data::ExtensionItem;
@@ -13,7 +14,7 @@ use ardia_ui::popovers::toast::{
 };
 use ardia_ui::settings::extras::{
     ONE_PASSWORD_APP, ONE_PASSWORD_EXTENSIONS, PAIRING_TITLE, in_applications_folder,
-    linux_allow_command, pairing_steps_on, password_app_needs_pairing,
+    linux_allow_command, password_app_needs_pairing,
 };
 use serde_json::Value;
 
@@ -160,7 +161,7 @@ pub fn pairing_toast_on(profile: PlatformProfile, now: i64, in_applications: boo
         kind: ToastKind::Info,
         message: format!(
             "{PAIRING_TITLE}\n{}",
-            pairing_steps_on(profile.platform, in_applications)
+            password_app_pairing_steps(profile.platform, in_applications)
         ),
         action: Some(action),
         icon: Some(ICON.to_owned()),
@@ -675,13 +676,8 @@ mod tests {
 
     #[cfg(unix)]
     fn make_fifo(path: &Path) {
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(path)
-                .status()
-                .expect("mkfifo runs")
-                .success()
-        );
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     }
 
     #[cfg(unix)]

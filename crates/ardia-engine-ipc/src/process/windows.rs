@@ -5,16 +5,31 @@ use std::process::{Child, Command, Stdio};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 
 use super::EngineChannel;
 
-pub(super) struct Tree(Job);
+#[path = "windows/handles.rs"]
+pub mod handles;
+#[path = "windows/pipes.rs"]
+mod pipes;
+
+const PIPE_ENV: &str = "ARDIA_ENGINE_PIPE";
+
+pub(super) struct Tree {
+    job: Job,
+    gates: pipes::Gates,
+}
 
 pub(super) fn spawn(mut command: Command) -> io::Result<(Child, Tree, EngineChannel)> {
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let pipes = pipes::ShellPipes::create()?;
+    command
+        .env(PIPE_ENV, pipes.name.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit());
     let job = Job::new()?;
     let mut child = command.spawn()?;
     if let Err(error) = job.assign(&child) {
@@ -22,34 +37,29 @@ pub(super) fn spawn(mut command: Command) -> io::Result<(Child, Tree, EngineChan
         let _ = child.wait();
         return Err(error);
     }
-    let (Some(writer), Some(reader)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::other("engine process has no stdio pipes"));
-    };
-    Ok((
-        child,
-        Tree(job),
-        EngineChannel {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-        },
-    ))
+    let (channel, gates) = pipes.for_engine(child.id());
+    Ok((child, Tree { job, gates }, channel))
 }
 
 pub fn engine_side_channel() -> io::Result<EngineChannel> {
-    Ok(EngineChannel {
-        reader: Box::new(io::stdin()),
-        writer: Box::new(io::stdout()),
-    })
+    let name = std::env::var(PIPE_ENV)
+        .map_err(|_| io::Error::other(format!("{PIPE_ENV} must name the shell's pipe")))?;
+    pipes::PipeName::given(name).engine_end()
 }
 
 impl Tree {
-    pub(super) fn signal(&self, child: &mut Child) -> io::Result<()> {
-        if self.0.terminate() {
-            return Ok(());
-        }
-        child.kill()
+    pub(super) fn signal(&self, child: &mut Child, _reaped: bool) -> io::Result<()> {
+        let ended = if self.job.terminate() {
+            Ok(())
+        } else {
+            child.kill()
+        };
+        self.gates.release_threads_waiting_for_the_engine();
+        ended
+    }
+
+    pub(super) fn is_empty(&self, _leader: &Child) -> io::Result<bool> {
+        Ok(self.job.running()? == 0)
     }
 }
 
@@ -95,6 +105,24 @@ impl Job {
 
     fn terminate(&self) -> bool {
         unsafe { TerminateJobObject(self.handle, 1) != 0 }
+    }
+
+    fn running(&self) -> io::Result<u32> {
+        let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let size = u32::try_from(std::mem::size_of_val(&counts)).map_err(io::Error::other)?;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&raw mut counts).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(counts.ActiveProcesses)
     }
 }
 

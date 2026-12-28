@@ -342,7 +342,8 @@ fn launch(mut config: LaunchConfig) -> anyhow::Result<i32> {
     crate::launch_journey::mark_startup();
     crate::profiling::start(&config.data_dir);
     let ended = platform::launch(config, adopts);
-    if !ardia_telemetry::writes_ended() {
+    let left_running = LEFT_RUNNING.load(std::sync::atomic::Ordering::Acquire);
+    if left_running || !ardia_telemetry::writes_ended() {
         std::mem::forget(instance);
     }
     ended
@@ -472,6 +473,7 @@ pub fn hosted_coordinator(
             }
             coordinator.after_first_windows(crate::auto_clean_up::start);
             owner_writes.run(&coordinator);
+            coordinator.start_omnibox_cache(config.chromium_data_dir());
             coordinator.start_plugins(&config.data_dir, config.scratch, plugins);
             coordinator.start_user_scripts(&config.data_dir);
             ipc::start_ipc(&config, &coordinator);
@@ -483,6 +485,8 @@ pub fn hosted_coordinator(
         once_owned,
     })
 }
+
+static LEFT_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn run_standalone(
     config: LaunchConfig,
@@ -534,6 +538,7 @@ fn run_standalone(
     let plugins =
         crate::plugins::v3::Launch::preload(&coordinator, &config.data_dir, config.scratch);
     owner_writes.run(&coordinator);
+    coordinator.start_omnibox_cache(config.chromium_data_dir());
     engine.set_policy(Arc::new(AppPolicy::new(coordinator.weak(), Vec::new())));
     crate::telemetry::started(&coordinator);
     crate::auto_clean_up::start(&coordinator);
@@ -567,7 +572,9 @@ fn run_standalone(
     crate::telemetry::quit();
     crate::profiling::stop();
     coordinator.flush();
-    coordinator.stop_control_socket_by(quit_by);
+    if !coordinator.stop_extras_by(quit_by) {
+        LEFT_RUNNING.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok(0)
 }
 
@@ -778,7 +785,8 @@ mod launch_session_counts {
             image::ExtendedColorType::Rgba8,
         )
         .expect("encoded");
-        crate::capture::copy_png_here(app, png, reaches)
+        let picture = crate::capture::PagePicture { png, bitmap: None };
+        crate::capture::copy_png_here(app, picture, reaches, Default::default())
             .block()
             .expect("kept in the instance");
         assert!(

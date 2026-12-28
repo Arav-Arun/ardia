@@ -36,15 +36,19 @@ on:
       - "crates/ardia-engine/src/launch.rs"
       - "crates/ardia-engine/src/launch/**"
       - "crates/ardia-engine/src/macos/bridge.mm"
+      - "crates/ardia-engine-ipc/src/process/**"
+      - "crates/ardia-engine-ipc/tests/fixtures/**"
       - "crates/ardia-state/src/commands.rs"
       - "crates/ardia-state/src/live/**"
       - "crates/ardia-omnibox/src/bangs.rs"
       - "crates/ardia-theme/src/layout.rs"
       - "crates/ardia-ui/src/keybindings.rs"
+      - "crates/ardia-ui/src/media/session.rs"
       - "crates/ardia-ui/src/report/state.rs"
       - "crates/ardia-ui/src/sidebar/tab_switcher.rs"
       - "crates/ardia-ui/src/window/browser_window.rs"
       - "crates/ardia-ui/src/window/commands.rs"
+      - "crates/ardia-ui/src/window/mod.rs"
       - "crates/ardia-webkit/src/notification.rs"
       - "packages/ardiacore/ios/page_script.js"
       - "packages/sync/ios/Core/Wordlist.swift"
@@ -83,6 +87,7 @@ on:
       - "scripts/lib/control-start.mjs"
       - "scripts/lib/engine-fresh.sh"
       - "scripts/lib/engine-newer.py"
+      - "scripts/lib/git-fetch"
       - "scripts/lib/launchservices.sh"
       - "scripts/lib/packages.cjs"
       - "scripts/lib/paths.sh"
@@ -103,6 +108,7 @@ on:
       - "spec/engine/build-windows.md"
       - "scripts/windows/engine/series-win"
       - "scripts/windows/engine/series_win.py"
+      - "scripts/windows/engine/src/**"
       - "scripts/windows/engine/patches/**"
       - "infra/feedback/lib/**"
       - "patches/**"
@@ -215,6 +221,7 @@ jobs:
       - id: shards
         env:
           ONLY: ${{ steps.scope.outputs.only }}
+          ENGINE: ${{ steps.scope.outputs.engine }}
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -226,23 +233,39 @@ jobs:
             if [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ] && [ -n "${PR:-}" ]; then
               labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.labels[].name]') || exit 1
             fi
-            case "$labels" in
+            case "$ENGINE $labels" in
               *'"full-ci"'* | *'"land"'*) echo "shards=[1,2,3,4,5]" >> "$GITHUB_OUTPUT" ;;
-              *)
-                echo "::notice::Unscoped Linux engine fixtures wait for land or full-ci on pull requests"
+              "false "*)
+                echo "::notice::This pull request edits no Linux or shared desktop engine source, so its unscoped Linux engine fixtures wait for land or full-ci"
                 echo "shards=[]" >> "$GITHUB_OUTPUT"
                 ;;
+              *) echo "shards=[1,2,3,4,5]" >> "$GITHUB_OUTPUT" ;;
             esac
           else
             echo "shards=[1,2,3,4,5]" >> "$GITHUB_OUTPUT"
           fi
+      - name: Get the reuse scripts from the default branch
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+          persist-credentials: false
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/check-reuse.mjs
+            /scripts/ci/matrix-reuse.mjs
       - name: Record what each job covers
         if: github.event_name == 'pull_request'
         continue-on-error: true
         env:
           MATRIX: ${{ steps.shards.outputs.shards }}
           ONLY: ${{ steps.scope.outputs.only }}
-        run: node scripts/ci/matrix-reuse.mjs fixtures --record
+        run: node default-branch/scripts/ci/matrix-reuse.mjs fixtures --record
       - id: reuse
         name: Find jobs that already passed on this commit
         if: github.event_name == 'pull_request' && github.event.action == 'labeled' && github.run_attempt == 1
@@ -255,7 +278,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           MATRIX: ${{ steps.shards.outputs.shards }}
           ONLY: ${{ steps.scope.outputs.only }}
-        run: node scripts/ci/matrix-reuse.mjs fixtures
+        run: node default-branch/scripts/ci/matrix-reuse.mjs fixtures
 
   checks:
     name: Linux engine fixtures
@@ -300,15 +323,19 @@ jobs:
             /crates/ardia-engine/src/launch.rs
             /crates/ardia-engine/src/launch/
             /crates/ardia-engine/src/macos/bridge.mm
+            /crates/ardia-engine-ipc/src/process/
+            /crates/ardia-engine-ipc/tests/fixtures/
             /crates/ardia-omnibox/src/bangs.rs
             /crates/ardia-state/src/commands.rs
             /crates/ardia-state/src/live/
             /crates/ardia-theme/src/layout.rs
             /crates/ardia-ui/src/keybindings.rs
+            /crates/ardia-ui/src/media/session.rs
             /crates/ardia-ui/src/report/state.rs
             /crates/ardia-ui/src/sidebar/tab_switcher.rs
             /crates/ardia-ui/src/window/browser_window.rs
             /crates/ardia-ui/src/window/commands.rs
+            /crates/ardia-ui/src/window/mod.rs
             /crates/ardia-webkit/src/notification.rs
             /engine/
             /infra/feedback/lib/

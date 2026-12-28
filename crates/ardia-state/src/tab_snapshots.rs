@@ -1,9 +1,14 @@
+mod cache;
+#[cfg(test)]
+mod cache_tests;
 mod disk;
 #[cfg(kani)]
 mod proofs;
 #[cfg(test)]
 mod tests;
+mod worker;
 
+pub use cache::{SnapshotLimits, TabSnapshots};
 pub use disk::{HEADER_LEN, SnapshotDisk, SnapshotFolder};
 
 use crate::tabs::Tab;

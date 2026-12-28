@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { earlierRuns as earlierRunsOf, jobFingerprints, lookUp, notice, orRunEverything, queryFor, reusableJobs, saveOutputs } from "./check-reuse.mjs";
 export { MAX_AGE_MS } from "./check-reuse.mjs";
 
-const SOURCE = { workflow: "Windows", scopeJob: "identity", title: "Windows job scopes" };
+const SOURCE = { workflow: "Windows", workflowPath: ".github/workflows/windows.yml", scopeJob: "identity", title: "Windows job scopes" };
 
 const X64 = ["full", "package_build", "version"];
 const ARM64 = ["arm64_build", "full", "version"];

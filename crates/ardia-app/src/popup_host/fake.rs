@@ -88,11 +88,15 @@ impl PopupHostBridge for FakePopupHostBridge {
         };
     }
 
+    fn page_may_focus(&self, _: &AppCoordinator, _: &TabId) -> bool {
+        true
+    }
+
     fn pointer_from_bottom(&self, _: &AppCoordinator, _: &TabId) -> Option<f64> {
         None
     }
 
-    fn switcher_keys_held(&self, _: Modifiers) -> bool {
+    fn switcher_keys_held(&self, _: Modifiers, _: gpui::Modifiers) -> bool {
         false
     }
 }

@@ -53,7 +53,7 @@ const noted = (scope) => {
   const [, title, message] = record(scope).match(/^::notice title=([^:]+)::(.*)$/);
   return [{ title, message }];
 };
-const suite = (id, scope, results = {}, { draft = false, notes = noted(scope), age = 60_000, workflow = "Linux", event = "pull_request", total } = {}) => {
+const suite = (id, scope, results = {}, { draft = false, notes = noted(scope), age = 60_000, workflow = "Linux", file = { path: ".github/workflows/linux.yml" }, event = "pull_request", total } = {}) => {
   const planned = started({}, scope);
   const nodes = [{ name: `identity${draft ? " (draft)" : ""}`, conclusion: "SUCCESS" }];
   const known = jobsIn({ ...recording(scope), full: "true" });
@@ -67,7 +67,7 @@ const suite = (id, scope, results = {}, { draft = false, notes = noted(scope), a
   }
   return {
     createdAt: new Date(NOW - age).toISOString(),
-    workflowRun: { databaseId: id, event, workflow: { name: workflow } },
+    workflowRun: { databaseId: id, event, file, workflow: { name: workflow } },
     checkRuns: { totalCount: total ?? nodes.length, nodes },
     ready: { nodes: draft ? [] : [{ annotations: { nodes: notes } }] },
     draft: { nodes: draft ? [{ annotations: { nodes: notes } }] : [] },
@@ -196,6 +196,16 @@ test("a run counts only for this pull request's commit, base and last day", () =
   assert.ok(suite(10, recording(FULL_CI)).checkRuns.totalCount <= Number(QUERY.match(/checkRuns\(first: (\d+), filterBy: \{ checkType: LATEST \}\)/)[1]), "the lookup reads every check of the largest run");
 });
 
+test("a run named Linux from another workflow file, or from an unknown one, reuses nothing", () => {
+  for (const file of [{ path: ".github/workflows/kani.yml" }, { path: "" }, {}, null]) {
+    const posing = suite(20, FULL_CI, {}, { file });
+    assert.deepEqual(runsOf([posing]), [], JSON.stringify(file));
+    assert.deepEqual(runsOf([suite(10, FULL_CI), posing]), [], `${JSON.stringify(file)} after a real run`);
+  }
+  const other = suite(20, FULL_CI, {}, { workflow: "Kani", file: { path: ".github/workflows/kani.yml" } });
+  assert.deepEqual(runsOf([suite(10, FULL_CI), other]).map((run) => run.id), [10], "a workflow with its own name changes nothing");
+});
+
 test("the lookup runs only for a label's first attempt, and every pull request run records its scopes", () => {
   const { steps, permissions, name } = jobs.identity;
   const step = steps.find((item) => item.id === "reuse");
@@ -204,7 +214,7 @@ test("the lookup runs only for a label's first attempt, and every pull request r
   assert.equal(runs("pull_request", "labeled", 2), false, "Re-run all jobs runs everything");
   for (const action of ["opened", "synchronize", "reopened", "ready_for_review"]) assert.equal(runs("pull_request", action), false, action);
   for (const event of ["push", "workflow_dispatch", "workflow_call"]) assert.equal(runs(event), false, event);
-  const recorder = steps.find((item) => item.run === "node scripts/ci/linux-reuse.mjs --record");
+  const recorder = steps.find((item) => item.run === "node default-branch/scripts/ci/linux-reuse.mjs --record");
   assert.equal(recorder.if, "github.event_name == 'pull_request'");
   for (const item of [step, recorder]) {
     assert.equal(item["continue-on-error"], true);
@@ -214,8 +224,16 @@ test("the lookup runs only for a label's first attempt, and every pull request r
   }
   assert.match(QUERY, new RegExp(`checkName: "${name.split("$")[0]}"`));
   assert.equal(permissions.checks, "read");
-  const checkout = steps.find((item) => item.with?.["sparse-checkout"]).with["sparse-checkout"].split("\n");
-  for (const script of ["check-reuse", "linux-reuse"]) assert.ok(checkout.includes(`scripts/ci/${script}.mjs`), script);
+  assert.equal(step.run, "node default-branch/scripts/ci/linux-reuse.mjs");
+  const checkouts = steps.filter((item) => item.uses?.startsWith("actions/checkout@"));
+  const [own, pinned] = checkouts;
+  assert.equal(checkouts.length, 2);
+  assert.deepEqual([own.with.ref, own.with.path, own.if], [undefined, undefined, undefined], "planning reads this run's own commit");
+  assert.doesNotMatch(own.with["sparse-checkout"], /reuse/);
+  assert.deepEqual([pinned.with.ref, pinned.with.path, pinned.if], ["${{ github.event.repository.default_branch }}", "default-branch", "github.event_name == 'pull_request'"]);
+  assert.deepEqual(pinned.with["sparse-checkout"].trim().split("\n"), ["/scripts/ci/check-reuse.mjs", "/scripts/ci/linux-reuse.mjs"]);
+  assert.equal(pinned["continue-on-error"], true, "a failed checkout costs the lookup, not the run");
+  assert.ok(steps.indexOf(pinned) > steps.findIndex((item) => item.id === "depth") && steps.indexOf(pinned) < steps.indexOf(recorder));
 });
 
 test("every identity output a job reads decides whether it can be reused, except the ones that can't change its verdict", () => {
@@ -306,6 +324,8 @@ test("the script asks GitHub once and runs everything when the answer is an erro
   green.createdAt = new Date().toISOString();
   const answer = JSON.stringify({ data: { repository: repositoryOf([green]) } });
   assert.deepEqual(started(run(answer).outputs, FULL_CI), ["x64_build", ...ARM64, ...installs(NEW_SUITES)]);
+  green.workflowRun.file.path = ".github/workflows/kani.yml";
+  assert.deepEqual(run(JSON.stringify({ data: { repository: repositoryOf([green]) } })).outputs, {}, "the script checks the workflow file too");
   for (const [body, status] of [["", 1], [answer, "killed"], ["not json", 0], [JSON.stringify({ data: { repository: { pullRequest: null, object: null } } }), 0]]) {
     const failed = run(body, status);
     assert.deepEqual(failed.outputs, {});

@@ -118,7 +118,7 @@ impl HostPolicy for AppPolicy {
         if is_unmodified_escape(coordinator.backend(), event) {
             return coordinator.handle_unclaimed_escape(window);
         }
-        coordinator.run_page_key(window, event, PageKeyReach::Unhandled)
+        coordinator.run_or_keep_page_key(window, event, PageKeyReach::Unhandled)
     }
 
     fn window_should_close(&self, window: EngineWindowId) -> bool {
@@ -389,10 +389,10 @@ impl AppCoordinator {
             }
             return false;
         }
-        self.run_page_key(engine_window, event, PageKeyReach::Reserved)
+        self.run_or_keep_page_key(engine_window, event, PageKeyReach::Reserved)
     }
 
-    fn run_page_key(
+    pub(crate) fn run_page_key(
         &self,
         engine_window: EngineWindowId,
         event: &ardia_engine::KeyEvent,
@@ -473,12 +473,10 @@ impl AppCoordinator {
     }
 
     pub fn step_linux_page_hold(&self, hold: u64, step: crate::linux_page_keys::HoldStep) {
-        let mut holds = self.linux_page_holds.lock();
-        match step {
-            crate::linux_page_keys::HoldStep::Activate { window_active } => {
-                holds.activate(hold, window_active)
-            }
-            crate::linux_page_keys::HoldStep::Finish => holds.finish(hold),
+        let press_ran_out = self.linux_page_holds.lock().step(hold, step);
+        if press_ran_out {
+            self.signal
+                .emit(ardia_ui::host_data::HostTopics::SWITCHER_KEYS);
         }
     }
 

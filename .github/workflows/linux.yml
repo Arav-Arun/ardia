@@ -39,6 +39,7 @@ on:
       - "scripts/lib/control-start.mjs"
       - "scripts/lib/instance.mjs"
       - "scripts/lib/cargo-path.sh"
+      - "scripts/lib/git-fetch"
       - "scripts/ci/gpui-linux-*"
       - "scripts/ci/linux-node24.sh"
       - "scripts/release/official-plugins.py"
@@ -175,8 +176,6 @@ jobs:
           sparse-checkout: |
             version.env
             scripts/ci/gpui-plan.py
-            scripts/ci/check-reuse.mjs
-            scripts/ci/linux-reuse.mjs
           sparse-checkout-cone-mode: false
       - id: identity
         env:
@@ -268,13 +267,28 @@ jobs:
               : full ? "Full run: build libardia_app.so, package all formats, smoke test and run install tests."
               : build ? "Fast run: build libardia_app.so with ci-package profile, package tarball/.AppImage and smoke test."
               : "No Linux packaging, platform, engine or dependency file changed, so Linux GPUI skips the build, packaging and smoke test.");
+      - name: Get the reuse scripts from the default branch
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+          persist-credentials: false
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/check-reuse.mjs
+            /scripts/ci/linux-reuse.mjs
       - name: Record what each job covers
         if: github.event_name == 'pull_request'
         continue-on-error: true
         env:
           SCOPE: ${{ toJSON(steps.depth.outputs) }}
           VERSION: ${{ steps.identity.outputs.version }}
-        run: node scripts/ci/linux-reuse.mjs --record
+        run: node default-branch/scripts/ci/linux-reuse.mjs --record
       - id: reuse
         name: Find jobs that already passed on this commit
         if: github.event_name == 'pull_request' && github.event.action == 'labeled' && github.run_attempt == 1
@@ -287,7 +301,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SCOPE: ${{ toJSON(steps.depth.outputs) }}
           VERSION: ${{ steps.identity.outputs.version }}
-        run: node scripts/ci/linux-reuse.mjs
+        run: node default-branch/scripts/ci/linux-reuse.mjs
       - id: engine-history
         if: steps.depth.outputs.full == 'true' && inputs.version == '' && inputs.build != 'app' && inputs.cpu != 'arm64'
         run: |
@@ -1371,6 +1385,7 @@ jobs:
             /scripts/verify-packaged-features-client.c
             /version.env
             /scripts/lib/cargo-path.sh
+            /scripts/lib/git-fetch
       - *prepare_binary_runner
       - id: apt-meta
         run: |

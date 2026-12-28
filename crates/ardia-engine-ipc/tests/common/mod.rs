@@ -1,4 +1,4 @@
-mod relaunch;
+pub mod relaunch;
 
 use ardia_engine_ipc::EngineLaunch;
 use ardia_engine_ipc::engine::run_reference_engine;

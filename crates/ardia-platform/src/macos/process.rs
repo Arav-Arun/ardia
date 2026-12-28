@@ -4,6 +4,9 @@ use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::thread;
 
+pub(crate) const SEND_FLAGS: libc::c_int = 0;
+pub(crate) const RECEIVE_FLAGS: libc::c_int = 0;
+
 pub(crate) struct ExitWatch {
     queue: OwnedFd,
 }

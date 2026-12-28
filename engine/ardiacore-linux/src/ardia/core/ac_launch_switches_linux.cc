@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "ardia/desktop/ac_desktop_launch_policy.h"
 #include "ardia/desktop/ac_desktop_memory_policy.h"
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_cast_core.h"
@@ -24,6 +25,7 @@
 #include "base/path_service.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
+#include "chrome/browser/ardia/ac_ipc_channel.h"  // nogncheck
 #include "chrome/common/chrome_switches.h"
 #include "content/public/common/content_switches.h"
 
@@ -158,17 +160,7 @@ void ReadDesktopEnvironment(base::Environment& environment) {
   } else if (home) {
     desktop.autostart_directory = Below(*home, ".config/autostart");
   }
-  if (const auto data = AbsoluteVariable(environment, "XDG_DATA_HOME")) {
-    desktop.application_directories.push_back(Below(*data, "applications"));
-  } else if (home) {
-    desktop.application_directories.push_back(Below(*home, ".local/share/applications"));
-  }
-  const std::string shared = NonEmptyVariable(environment, "XDG_DATA_DIRS").value_or("/usr/local/share:/usr/share");
-  for (const std::string& directory : AbsoluteDirectories(shared)) {
-    desktop.application_directories.push_back(Below(directory, "applications"));
-  }
   desktop.search_path = AbsoluteDirectories(environment.GetVar("PATH").value_or(""));
-  desktop.current_desktop = environment.GetVar("XDG_CURRENT_DESKTOP").value_or("");
 }
 
 const base::CommandLine& CommandLine() {
@@ -477,6 +469,9 @@ void InitializeLinuxLaunchConfig() {
             .value_or(""));
     return;
   }
+  if (OutOfProcessEngine()) {
+    ardia::ipc::HoldShellSocket();
+  }
   auto* command = base::CommandLine::ForCurrentProcess();
   AppLaunchArgs() =
       linux_app::LaunchArgsFromProgram(original_args, command->argv().front());
@@ -508,8 +503,9 @@ void InitializeLinuxLaunchConfig() {
         command->GetSwitchValueASCII(std::string(linux_app::kShellSwitch));
     struct stat library_stat = {};
     launch_env.library_exists =
-        ::stat(library_path.value().c_str(), &library_stat) == 0 &&
-        S_ISREG(library_stat.st_mode);
+        OutOfProcessEngine() ||
+        (::stat(library_path.value().c_str(), &library_stat) == 0 &&
+         S_ISREG(library_stat.st_mode));
     if (linux_app::ShouldLoadAppLibrary(launch_env)) {
       AppLibraryStorage().active = true;
       AppLibraryStorage().path = library_path;
@@ -522,7 +518,9 @@ void InitializeLinuxLaunchConfig() {
       command->AppendSwitch(switches::kHideCrashRestoreBubble);
       command->AppendSwitch("keep-old-history");
       const auto data_dir = linux_app::ResolveAppDataDir(
-          cli_data_dir,
+          OutOfProcessEngine() && cli_data_dir.empty()
+              ? command->GetSwitchValueNative(switches::kUserDataDir)
+              : cli_data_dir,
           environment->GetVar("ARDIA_DATA_DIR").value_or(""),
           environment->GetVar("XDG_DATA_HOME").value_or(""),
           environment->GetVar("HOME").value_or(""));
@@ -569,11 +567,13 @@ void InitializeLinuxLaunchConfig() {
   MergeLinuxFeaturesUnlessListed(command, kDisableFeaturesSwitch,
                                  kFrozenTabMemoryPollFeature,
                                  kEnableFeaturesSwitch);
-  ardia::desktop_memory::Apply(
-      command, [](base::CommandLine* line, std::string_view features) {
-        MergeLinuxFeaturesUnlessListed(line, kDisableFeaturesSwitch, features,
-                                       kEnableFeaturesSwitch);
-      });
+  const auto disable_defaults = [](base::CommandLine* line,
+                                   std::string_view features) {
+    MergeLinuxFeaturesUnlessListed(line, kDisableFeaturesSwitch, features,
+                                   kEnableFeaturesSwitch);
+  };
+  ardia::desktop_launch::Apply(command, disable_defaults);
+  ardia::desktop_memory::Apply(command, disable_defaults);
   if (!command->HasSwitch(switches::kDiskCacheSize)) {
     command->AppendSwitchASCII(switches::kDiskCacheSize,
                                kProfileDiskCacheBytes);
@@ -594,8 +594,19 @@ void InitializeLinuxLaunchConfig() {
   }
 }
 
+void StartLinuxAppInItsOwnProfile() {
+  auto* command = base::CommandLine::ForCurrentProcess();
+  if (LinuxAppLibraryMode() && !command->HasSwitch(switches::kProfileDirectory)) {
+    command->AppendSwitchASCII(switches::kProfileDirectory, "Default");
+  }
+}
+
 bool BackgroundInstance() {
   return CommandLine().HasSwitch(kBackgroundSwitch);
+}
+
+bool OutOfProcessEngine() {
+  return CommandLine().HasSwitch(kOutOfProcessEngineSwitch);
 }
 
 bool LinuxPrivateClipboard() {

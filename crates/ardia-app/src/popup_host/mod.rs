@@ -47,7 +47,8 @@ pub trait PopupHostBridge: PopupPolicy + PopoverPresenter {
     ) -> Option<HostWindowHandle>;
     fn hold_page(&self, app: &AppCoordinator, window: &WindowId, hold: PageHold);
     fn pointer_from_bottom(&self, app: &AppCoordinator, tab: &TabId) -> Option<f64>;
-    fn switcher_keys_held(&self, binding: Modifiers) -> bool;
+    fn switcher_keys_held(&self, binding: Modifiers, live: gpui::Modifiers) -> bool;
+    fn page_may_focus(&self, app: &AppCoordinator, tab: &TabId) -> bool;
 }
 
 pub struct NativePopupHostBridge;
@@ -117,11 +118,10 @@ pub fn menu_open() -> bool {
     crate::menu_tracking::is_tracking()
 }
 
-pub fn switcher_keys_held(app: &AppCoordinator, binding: Modifiers) -> bool {
+pub fn switcher_keys_held(app: &AppCoordinator, binding: Modifiers, live: gpui::Modifiers) -> bool {
     crate::synthetic_input::enabled()
-        || app
-            .linux_page_keys_held(binding)
-            .unwrap_or_else(|| with_bridge(|host| host.switcher_keys_held(binding)))
+        || (app.linux_page_keys_held(binding).unwrap_or(true)
+            && with_bridge(|host| host.switcher_keys_held(binding, live)))
 }
 
 pub fn native_menus() -> bool {
