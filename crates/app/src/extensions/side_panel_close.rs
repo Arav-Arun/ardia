@@ -107,17 +107,10 @@ impl AppCoordinator {
                     .entry(card.url.clone())
                     .or_default()
                     .insert(tab.clone());
+                entry.shown_tabs.retain(|id| !card.owners.contains(id));
             }
             entry.close_on(tab);
-            let shows_closed_page = |id: &TabId| {
-                entry.cards.iter().any(|card| {
-                    card.owners.contains(id) && entry.closed_pages.contains_key(&card.url)
-                })
-            };
-            entry
-                .shown_tabs
-                .iter()
-                .any(|id| live(id) && !shows_closed_page(id))
+            entry.shown_tabs.iter().any(live)
         };
         if others {
             self.hide_side_panel(window);

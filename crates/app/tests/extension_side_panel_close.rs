@@ -523,3 +523,42 @@ fn opening_a_page_a_tab_used_to_show_leaves_that_tabs_closed_panel_closed() {
         app.begin_shutdown();
     }
 }
+
+#[test]
+fn closing_a_shared_page_and_then_the_last_open_one_shuts_the_panel() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        let four = open_tab(&app, &window, "https://four.example/");
+        own_panel_page(&engine, &app, &two, "panel.html?tab=2");
+        own_panel_page(&engine, &app, &four, "panel.html?tab=4");
+        switch_to(&app, &window, &three);
+        app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "a".into(),
+        });
+        show(&app, &window);
+        for tab in [&two, &one] {
+            switch_to(&app, &window, tab);
+            assert!(showing(&app, &window));
+        }
+
+        close(&app, &window, by);
+        switch_to(&app, &window, &two);
+        assert!(
+            showing(&app, &window),
+            "the second tab's own page is still open"
+        );
+        close(&app, &window, by);
+        switch_to(&app, &window, &four);
+        assert!(
+            !showing(&app, &window),
+            "no page is open any more, so a tab with its own page opens none"
+        );
+        app.begin_shutdown();
+    }
+}
