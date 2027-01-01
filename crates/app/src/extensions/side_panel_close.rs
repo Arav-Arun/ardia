@@ -1,7 +1,7 @@
 use state::{TabId, WindowId};
 
 use super::SidePanelEntry;
-use crate::coordinator::AppCoordinator;
+use crate::coordinator::{AppCoordinator, Bridge};
 
 impl SidePanelEntry {
     pub(super) fn close_on(&mut self, tab: TabId) {
@@ -28,7 +28,38 @@ impl SidePanelEntry {
     }
 }
 
+impl Bridge {
+    pub(super) fn take_side_panel(&mut self, window: &WindowId) -> Option<SidePanelEntry> {
+        let entry = self.side_panels.remove(window)?;
+        self.shut_side_panels.insert(
+            window.clone(),
+            SidePanelEntry {
+                profile: entry.profile.clone(),
+                extension_id: entry.extension_id.clone(),
+                hidden: true,
+                closed_tabs: entry.closed_tabs.clone(),
+                closed_pages: entry.closed_pages.clone(),
+                ..SidePanelEntry::default()
+            },
+        );
+        Some(entry)
+    }
+}
+
 impl AppCoordinator {
+    pub(super) fn recall_closed_side_panels(&self, window: &WindowId, extension_id: &str) {
+        let Some((profile, _)) = self.extension_profile(window) else {
+            return;
+        };
+        let mut bridge = self.bridge.lock();
+        if let Some(entry) = bridge.shut_side_panels.remove(window)
+            && entry.extension_id == extension_id
+            && entry.profile == profile
+        {
+            bridge.side_panels.entry(window.clone()).or_insert(entry);
+        }
+    }
+
     pub(crate) fn close_side_panel_on_tab(&self, window: &WindowId) {
         let shown = {
             let bridge = self.bridge.lock();
@@ -203,5 +234,59 @@ mod tests {
             }
         }
         assert_eq!(states, 8 * 3 * 4 * 4 * 2);
+    }
+
+    #[test]
+    fn a_shut_panel_opens_again_for_the_clicked_tab_and_the_one_on_screen() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(1);
+        let app = &world.app;
+        let window = app.store().snapshot().window_order[0].clone();
+        let (front, back) = (world.front.clone(), world.hidden[0].clone());
+        for (tab, path) in [(&front, "front.html"), (&back, "back.html")] {
+            let page = app.engine_tab(tab).expect("a live page");
+            world.engine.set_tab_side_panel(page, "alpha", path);
+        }
+        let flip = || app.flip_side_panel_on(&window, Some(back.clone()), "alpha");
+        let hidden_on = |tab: &TabId| {
+            app.sync_side_panel_on(&window, Some(tab.clone()));
+            let bridge = app.bridge.lock();
+            bridge.side_panels.get(&window).map(|entry| entry.hidden)
+        };
+        flip();
+        assert_eq!(hidden_on(&front), Some(false));
+
+        flip();
+        assert_eq!(hidden_on(&front), None, "closing both shuts the panel");
+        assert_eq!(hidden_on(&back), None);
+
+        flip();
+        assert_eq!(hidden_on(&back), Some(false));
+        assert_eq!(hidden_on(&front), Some(false), "one click opens both");
+    }
+
+    #[test]
+    fn tabs_closed_in_a_shut_panel_are_forgotten_with_their_extension_or_window() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(0);
+        let app = &world.app;
+        let window = app.store().snapshot().window_order[0].clone();
+        let front = world.front.clone();
+        let (profile, _) = app.extension_profile(&window).expect("a profile");
+        let kept = || app.bridge.lock().shut_side_panels.contains_key(&window);
+        let close = || {
+            app.open_side_panel(&window, Some(front.clone()), "alpha");
+            assert!(!kept(), "an open panel has its own closed tabs");
+            app.close_side_panel_on(&window, Some(front.clone()));
+            assert!(kept());
+        };
+        close();
+        app.close_extension_views(&profile, "beta");
+        assert!(kept(), "another extension going away changes nothing");
+        app.close_extension_views(&profile, "alpha");
+        assert!(!kept());
+        close();
+        app.forget_closed_window(&window);
+        assert!(!kept());
     }
 }

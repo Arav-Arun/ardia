@@ -1220,6 +1220,7 @@ impl AppCoordinator {
                 self.close_side_panel_on(window, shown_page);
             }
         } else {
+            self.recall_closed_side_panels(window, extension_id);
             if let Some(shown) = &shown_page {
                 self.renew_side_panel_if_closed(window, shown);
             }
@@ -1262,6 +1263,7 @@ impl AppCoordinator {
         let Some((profile, _)) = self.extension_profile(window) else {
             return;
         };
+        self.recall_closed_side_panels(window, extension_id);
         let reopening = self
             .bridge
             .lock()
@@ -1451,6 +1453,9 @@ impl AppCoordinator {
             };
             entry.shown_tabs.insert(tab.clone());
             entry.closed_tabs.remove(&tab);
+            for closed_with in entry.closed_pages.values_mut() {
+                closed_with.remove(&tab);
+            }
             if let Some(closed_with) = entry.closed_pages.remove(&url) {
                 entry.closed_tabs.retain(|id| !closed_with.contains(id));
             }
@@ -1518,7 +1523,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn shut_side_panel(&self, window: &WindowId) {
-        let Some(entry) = self.bridge.lock().side_panels.remove(window) else {
+        let Some(entry) = self.bridge.lock().take_side_panel(window) else {
             return;
         };
         for card in &entry.cards {
@@ -1914,7 +1919,7 @@ impl AppCoordinator {
                         entry.hidden = true;
                     }
                     if entry.cards.is_empty() {
-                        bridge.side_panels.remove(window);
+                        bridge.take_side_panel(window);
                     }
                     true
                 }

@@ -48,6 +48,10 @@ impl AppCoordinator {
         for window in panels {
             self.shut_side_panel(&window);
         }
+        self.bridge
+            .lock()
+            .shut_side_panels
+            .retain(|_, panel| !matches(&panel.profile, &panel.extension_id));
     }
 
     pub(crate) fn extensions_changed(&self, profile_filter: Option<&str>) {

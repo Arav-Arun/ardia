@@ -419,3 +419,107 @@ fn opening_a_closed_panel_again_on_another_tab_loads_a_new_page() {
         app.begin_shutdown();
     }
 }
+
+#[test]
+fn closing_the_last_open_page_keeps_another_tabs_closed_panel_closed() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        switch_to(&app, &window, &one);
+        let toggle = || {
+            app.extension_command(ExtensionCommand::ToggleSidePanel {
+                window: window.clone(),
+                extension_id: "a".into(),
+            });
+            show(&app, &window);
+        };
+        toggle();
+        for tab in [&three, &two, &one] {
+            switch_to(&app, &window, tab);
+            assert!(showing(&app, &window), "the panel is open on every tab");
+        }
+
+        close(&app, &window, by);
+        switch_to(&app, &window, &two);
+        assert!(showing(&app, &window), "the default page is still open");
+        close(&app, &window, by);
+        for tab in [&one, &three, &two] {
+            switch_to(&app, &window, tab);
+            assert!(!showing(&app, &window), "the panel is closed on every tab");
+        }
+        let four = open_tab(&app, &window, "https://four.example/");
+        own_panel_page(&engine, &app, &four, "panel.html?tab=4");
+        switch_to(&app, &window, &two);
+        switch_to(&app, &window, &four);
+        assert!(
+            !showing(&app, &window),
+            "nothing opens by itself once the last page is closed"
+        );
+
+        switch_to(&app, &window, &two);
+        toggle();
+        assert!(showing(&app, &window), "the default page opens again");
+        switch_to(&app, &window, &three);
+        assert!(showing(&app, &window), "on the other tab that shows it too");
+        switch_to(&app, &window, &one);
+        assert!(
+            !showing(&app, &window),
+            "the first tab's own page stays closed"
+        );
+        toggle();
+        assert!(
+            showing(&app, &window),
+            "until it is opened there, which takes one click"
+        );
+        app.begin_shutdown();
+    }
+}
+
+#[test]
+fn opening_a_page_a_tab_used_to_show_leaves_that_tabs_closed_panel_closed() {
+    for by in [Close::Button, Close::Toolbar] {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = coordinator(&engine);
+        let window = main_window(&app);
+        let one = open_tab(&app, &window, "https://one.example/");
+        let two = open_tab(&app, &window, "https://two.example/");
+        let three = open_tab(&app, &window, "https://three.example/");
+        let off = open_tab(&app, &window, "https://off.example/");
+        own_panel_page(&engine, &app, &one, "panel.html?tab=1");
+        switch_to(&app, &window, &one);
+        let toggle = || {
+            app.extension_command(ExtensionCommand::ToggleSidePanel {
+                window: window.clone(),
+                extension_id: "a".into(),
+            });
+            show(&app, &window);
+        };
+        toggle();
+        switch_to(&app, &window, &two);
+        assert!(showing(&app, &window));
+        close(&app, &window, by);
+
+        own_panel_page(&engine, &app, &two, "panel.html?tab=2");
+        toggle();
+        assert!(showing(&app, &window), "the second tab opens its own page");
+        let off = app.engine_tab(&off).expect("a live page");
+        engine.set_tab_has_side_panels(off, false);
+        close(&app, &window, by);
+        assert!(!showing(&app, &window));
+
+        switch_to(&app, &window, &three);
+        toggle();
+        assert!(showing(&app, &window), "the default page opens again");
+        switch_to(&app, &window, &two);
+        assert!(
+            !showing(&app, &window),
+            "the second tab's own page stays closed"
+        );
+        app.begin_shutdown();
+    }
+}
